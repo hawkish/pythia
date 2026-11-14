@@ -51,7 +51,7 @@ On approval, the first step is to create `~/git/pythia`, run
 - `pkgs.dockerTools.buildLayeredImage` reuses the flake's `default` package. The image then
   contains exactly the binary that CI tested.
 - A Dockerfile would compile a second time with a different toolchain.
-- Contents: the binary and `cacert`. `User = "65534"`, `Entrypoint = [ "pythia" "serve" ]`, and
+- Contents: the binary only (no `cacert`, since there's no TLS). `User = "65534"`, `Entrypoint = [ "pythia" "serve" ]`, and
   it exposes port 8080.
 
 ## 2. Server code
@@ -60,10 +60,10 @@ On approval, the first step is to create `~/git/pythia`, run
 
 | Crate | Notes |
 | --- | --- |
-| `rmcp` | Pin an exact `3.0.x` version (it changes fast). Features: `server`, `macros`, `transport-io`, `transport-streamable-http-server`. |
+| `rmcp` | Pinned to exactly `=3.9.0` (it ships a minor release about weekly). Features: `server`, `macros`, `transport-io`, `transport-streamable-http-server`. |
 | `tokio` | |
 | `axum` | |
-| `reqwest` | `default-features = false`, with `rustls-tls` and `json`. No OpenSSL, so the Nix build and the image need no system libraries. |
+| `reqwest` | `default-features = false`, with `json` and `query`, and **no TLS**: every rustls backend in 0.13 pulls in aws-lc-sys (cmake and clang in the sandbox), and Loki is plain HTTP in-cluster. An `https://` `LOKI_URL` is rejected at startup. |
 | `serde`, `serde_json`, `schemars` | `schemars` generates the tool input schemas. |
 | `clap` (derive) | |
 | `jiff` | Parses `since: "2h"` and RFC 3339 timestamps. |

@@ -1,12 +1,43 @@
-use anyhow::bail;
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Context};
+use clap::{Args, Parser, Subcommand};
+use rmcp::ServiceExt;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use pythia::loki::Loki;
+use pythia::render::Budget;
+use pythia::tools::Pythia;
 
 /// A read-only MCP server that lets Claude troubleshoot a cluster through Loki.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    #[command(flatten)]
+    loki: LokiArgs,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Args)]
+struct LokiArgs {
+    /// Loki's base URL. The default is the in-cluster service, which is what
+    /// the Deployment runs; for stdio, point it at a port-forward.
+    #[arg(
+        long,
+        env = "LOKI_URL",
+        default_value = "http://loki.monitoring.svc.cluster.local:3100"
+    )]
+    loki_url: String,
+    /// Tenant for a multi-tenant Loki, sent as X-Scope-OrgID.
+    #[arg(long, env = "LOKI_ORG_ID")]
+    org_id: Option<String>,
+    /// Hard cap on log lines (or series) in one tool result.
+    #[arg(long, env = "PYTHIA_MAX_LINES", default_value_t = 500)]
+    max_lines: usize,
+    /// Hard cap on bytes in one tool result. 64 KiB is about 16k tokens:
+    /// enough to read an incident, small enough to leave room to reason.
+    #[arg(long, env = "PYTHIA_MAX_BYTES", default_value_t = 65_536)]
+    max_bytes: usize,
 }
 
 #[derive(Subcommand)]
@@ -17,14 +48,81 @@ enum Command {
     Serve {
         #[arg(long, default_value = "0.0.0.0:8080")]
         listen: String,
+        /// The bearer token clients must send. Required: without it the logs
+        /// would be open to anything that can reach the port.
+        #[arg(long, env = "PYTHIA_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
 }
 
-fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
-        // The transports arrive with the server code; until then the binary
-        // only proves the flake, CI and image pipeline end to end.
-        Command::Stdio => bail!("stdio transport is not implemented yet"),
-        Command::Serve { listen } => bail!("serve on {listen} is not implemented yet"),
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // stderr only: in stdio mode stdout *is* the protocol, and one stray
+    // log line there corrupts the stream.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "pythia=info,rmcp=warn".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let loki = Loki::new(&cli.loki.loki_url, cli.loki.org_id)?;
+    let budget = Budget {
+        max_lines: cli.loki.max_lines,
+        max_bytes: cli.loki.max_bytes,
+    };
+    let pythia = Pythia::new(loki.clone(), budget);
+
+    match cli.command {
+        Command::Stdio => {
+            tracing::info!(loki = %loki.base_url(), "serving MCP on stdio");
+            pythia
+                .serve(rmcp::transport::stdio())
+                .await?
+                .waiting()
+                .await?;
+        }
+        Command::Serve { listen, token } => {
+            let token = match token {
+                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                _ => bail!("PYTHIA_TOKEN is not set: refusing to serve logs without a token"),
+            };
+            if !loki.ready().await {
+                // Not fatal: Loki restarting shouldn't crash-loop pythia too.
+                tracing::warn!(loki = %loki.base_url(), "Loki is not ready yet; tools will fail until it is");
+            }
+            let shutdown = CancellationToken::new();
+            let app = pythia::http::router(pythia, token, shutdown.clone());
+            let listener = tokio::net::TcpListener::bind(&listen)
+                .await
+                .with_context(|| format!("binding {listen}"))?;
+            tracing::info!(%listen, loki = %loki.base_url(), "serving MCP at /mcp");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    terminate().await;
+                    shutdown.cancel();
+                })
+                .await?;
+        }
     }
+    Ok(())
+}
+
+/// The kubelet stops a pod with SIGTERM, not Ctrl-C; waiting on both lets
+/// open SSE streams close cleanly instead of being killed mid-response.
+async fn terminate() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("installing a SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl_c.await;
 }
