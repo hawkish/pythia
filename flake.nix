@@ -1,10 +1,20 @@
 {
   description = "pythia - a read-only MCP server that lets Claude troubleshoot a cluster through Loki";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # Builds the dependencies as their own derivation, so a change under src/
+    # recompiles one crate instead of all of Cargo.lock, and lets clippy and
+    # the tests reuse that build instead of compiling everything again.
+    crane.url = "github:ipetkov/crane";
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      crane,
+    }:
     let
       systems = [
         "aarch64-darwin"
@@ -15,14 +25,14 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       # Single source of truth for the version: Cargo.toml.
       version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
-    in
-    {
-      packages = forAllSystems (
+
+      # Everything built from the crate, per system: the package, and the
+      # checks that `nix flake check` runs in CI.
+      build =
         pkgs:
         let
-          pythia = pkgs.rustPlatform.buildRustPackage {
-            pname = "pythia";
-            inherit version;
+          craneLib = crane.mkLib pkgs;
+          commonArgs = {
             # Only what cargo consumes: docs/CI/plan commits then don't
             # invalidate the build or the image.
             src = nixpkgs.lib.fileset.toSource {
@@ -34,13 +44,43 @@
                 (nixpkgs.lib.fileset.maybeMissing ./tests)
               ];
             };
-            cargoLock.lockFile = ./Cargo.lock;
-            meta = {
-              description = "Read-only MCP server that lets Claude troubleshoot a cluster through Loki";
-              homepage = "https://github.com/hawkish/pythia";
-              mainProgram = "pythia";
-            };
+            strictDeps = true;
           };
+          # Rebuilt only when Cargo.toml or Cargo.lock change.
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        in
+        {
+          pythia = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              # The test check below runs them, against the same dependencies.
+              doCheck = false;
+              meta = {
+                description = "Read-only MCP server that lets Claude troubleshoot a cluster through Loki";
+                homepage = "https://github.com/hawkish/pythia";
+                mainProgram = "pythia";
+              };
+            }
+          );
+          checks = {
+            clippy = craneLib.cargoClippy (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                cargoClippyExtraArgs = "--all-targets -- -D warnings";
+              }
+            );
+            test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+            fmt = craneLib.cargoFmt { inherit (commonArgs) src; };
+          };
+        };
+    in
+    {
+      packages = forAllSystems (
+        pkgs:
+        let
+          inherit (build pkgs) pythia;
         in
         {
           default = pythia;
@@ -69,6 +109,14 @@
             };
           };
         }
+      );
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          b = build pkgs;
+        in
+        b.checks // { inherit (b) pythia; }
       );
 
       devShells = forAllSystems (pkgs: {

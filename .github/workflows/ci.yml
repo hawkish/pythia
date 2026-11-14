@@ -25,26 +25,34 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    # Purging superseded caches deletes them through the Actions API.
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v7
-      - uses: DeterminateSystems/nix-installer-action@v23
+      # Upstream Nix, single-user, so cache-nix-action can save and restore
+      # /nix as plain files; it doesn't support DeterminateSystems' installer.
+      - uses: nixbuild/nix-quick-install-action@v35
+      # Every runner starts with an empty /nix, so without this each run
+      # compiles all of Cargo.lock from scratch. The key moves when the
+      # dependencies or the toolchain do; a change under src/ restores the
+      # same cache and recompiles only pythia on top of it.
+      - uses: nix-community/cache-nix-action@v7
         with:
-          # v21 made Determinate Nix the default; keep upstream Nix.
-          determinate: false
-      - name: Build
-        run: nix build --print-build-logs
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.toml', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          purge: true
+          purge-prefixes: nix-${{ runner.os }}-
+          purge-last-accessed: P7D
+          purge-primary-key: never
+      # The package, tests, clippy and rustfmt, all on one dependency build.
+      - name: Build, test and lint
+        run: nix flake check --print-build-logs
       # A broken image should fail the PR, not the release job after the
       # version has already been bumped.
       - name: Build image
         run: nix build .#image --print-build-logs
-      - name: Test and lint
-        # Single devShell invocation: each `nix develop` pays a flake eval.
-        run: |
-          nix develop --command bash -euc '
-            cargo test
-            cargo clippy --all-targets -- -D warnings
-            cargo fmt --check
-          '
 
   # Publishes only when HEAD is a release commit, and only after build is green
   # — the tag can't run ahead of the tests the way hand-tagging could. A release
@@ -91,10 +99,16 @@ jobs:
           notes=".github/release-notes/$TAG.md"
           [ -s "$notes" ] || { echo "no notes at $notes — run 'make notes' and commit them" >&2; exit 1; }
 
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: nixbuild/nix-quick-install-action@v35
+        if: steps.gate.outputs.should_release == 'true'
+      # The cache the build job just saved, so the image below is mostly
+      # already built. Read-only: the build job owns saving and purging.
+      - uses: nix-community/cache-nix-action@v7
         if: steps.gate.outputs.should_release == 'true'
         with:
-          determinate: false
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.toml', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: false
 
       # Before the tag: a tag whose image never made it to GHCR would be a
       # release nobody can deploy. --inputs-from pins skopeo to this flake's

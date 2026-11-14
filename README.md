@@ -80,13 +80,13 @@ and the other tools are unaffected.
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-nix build             # the binary, as CI builds it
+nix flake check       # the binary, tests, clippy and rustfmt, as CI runs them
 nix build .#image     # the OCI image, Linux only
 ```
 
-CI runs all of these on every push and PR. Run `nix build` before pushing when you change
-dependencies: the flake builds from `Cargo.lock` in a sandbox, so it catches what a warm local
-`cargo build` doesn't.
+CI runs `nix flake check` and builds the image on every push and PR. Run `nix flake check`
+before pushing when you change dependencies: the flake builds from `Cargo.lock` in a sandbox, so
+it catches what a warm local `cargo build` doesn't.
 
 ## Release
 
