@@ -7,6 +7,8 @@ Argo CD syncs it within three minutes.
 ## Connect
 
 ```bash
-claude mcp add --transport http pythia http://192.168.1.10:30310/mcp \
-  --header "Authorization: Bearer ${PYTHIA_TOKEN}"
+claude mcp add --transport http --scope user pythia http://192.168.1.10:30310/mcp \
+  --header 'Authorization: Bearer ${PYTHIA_TOKEN}'
 ```
+
+Single quotes keep `${PYTHIA_TOKEN}` literal in `~/.claude.json`. Claude Code expands it from the environment at startup, so a rotated token only needs a new shell.
