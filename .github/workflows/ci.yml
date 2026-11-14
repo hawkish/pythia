@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'plan.md'
+      - '.envrc'
+      # Never enters the build. A release commit always moves Cargo.toml, which
+      # is not ignored, so the release job below still fires for one.
+      - 'Makefile'
+      - '.github/release-notes/**'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'plan.md'
+      - '.envrc'
+      - 'Makefile'
+      - '.github/release-notes/**'
+  # Escape hatch: re-run a release whose job failed partway. Every step below
+  # is idempotent, so a second run finishes what the first one started.
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+        with:
+          # v21 made Determinate Nix the default; keep upstream Nix.
+          determinate: false
+      - name: Build
+        run: nix build --print-build-logs
+      # A broken image should fail the PR, not the release job after the
+      # version has already been bumped.
+      - name: Build image
+        run: nix build .#image --print-build-logs
+      - name: Test and lint
+        # Single devShell invocation: each `nix develop` pays a flake eval.
+        run: |
+          nix develop --command bash -euc '
+            cargo test
+            cargo clippy --all-targets -- -D warnings
+            cargo fmt --check
+          '
+
+  # Publishes only when HEAD is a release commit, and only after build is green
+  # — the tag can't run ahead of the tests the way hand-tagging could. A release
+  # is the image, the tag and its notes. Nothing rolls out by itself: the
+  # cluster runs whatever newTag cluster-platform pins.
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # The repo's default workflow permission is read, so both have to be asked
+    # for explicitly: the tag push and the GHCR push come back 403 otherwise.
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Tags, for the already-published check below.
+          fetch-depth: 0
+
+      # Read the subject from git rather than github.event.head_commit.message,
+      # which carries the body too and would match a commit that merely
+      # mentions a release.
+      - name: Is this a release commit?
+        id: gate
+        run: |
+          version=$(awk -F'"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version/{print $2; exit}' Cargo.toml)
+          tag="v$version"
+          subject=$(git log -1 --format=%s)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if grep -q "release: $tag$" <<<"$subject"; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "publishing $tag from: $subject"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "not a release commit for $tag, nothing to do: $subject"
+          fi
+
+      - name: Check the notes
+        if: steps.gate.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          notes=".github/release-notes/$TAG.md"
+          [ -s "$notes" ] || { echo "no notes at $notes — run 'make notes' and commit them" >&2; exit 1; }
+
+      - uses: DeterminateSystems/nix-installer-action@v23
+        if: steps.gate.outputs.should_release == 'true'
+        with:
+          determinate: false
+
+      # Before the tag: a tag whose image never made it to GHCR would be a
+      # release nobody can deploy. --inputs-from pins skopeo to this flake's
+      # nixpkgs instead of whatever the registry alias resolves to.
+      - name: Push image
+        if: steps.gate.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="docker://ghcr.io/hawkish/pythia:$TAG"
+          creds="$GITHUB_ACTOR:$GH_TOKEN"
+          skopeo() { nix run --inputs-from . nixpkgs#skopeo -- "$@"; }
+          if skopeo inspect --creds "$creds" "$image" >/dev/null 2>&1; then
+            echo "$image already exists, leaving it alone"
+            exit 0
+          fi
+          nix build .#image --print-build-logs
+          skopeo copy --dest-creds "$creds" docker-archive:result "$image"
+
+      - name: Tag
+        if: steps.gate.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already on origin, leaving it alone"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$TAG" -m "pythia $TAG"
+          git push origin "$TAG"
+
+      - name: Publish
+        if: steps.gate.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists, leaving it alone"
+            exit 0
+          fi
+          gh release create "$TAG" --verify-tag --title "pythia $TAG" \
+            --notes-file ".github/release-notes/$TAG.md" --latest
