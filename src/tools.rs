@@ -170,9 +170,27 @@ pub struct ErrorSummaryArgs {
     pub namespace: Option<String>,
 }
 
+/// The alternation the error filter matches on. A macro, not a const, so
+/// `concat!` can splice it into `ERROR_FILTER` at compile time.
+macro_rules! error_words {
+    () => {
+        "(error|exception|panic|fatal|fail)"
+    };
+}
+
 /// Case-insensitive on purpose: Go services log "error", Java ones "ERROR",
 /// Erlang ones "[error]", and missing one of them hides a whole namespace.
-const ERROR_FILTER: &str = r#"|~ "(?i)(error|exception|panic|fatal|fail)""#;
+///
+/// The `!=` drops lines that quote this filter. Loki logs every query it
+/// runs, filter text included, so without it each call would find its own
+/// query logs and report them as the newest errors.
+const ERROR_FILTER: &str = concat!(
+    r#"|~ "(?i)"#,
+    error_words!(),
+    r#"" != ""#,
+    error_words!(),
+    r#"""#
+);
 const JOURNAL_ERRORS: &str = r#"{job="systemd-journal", level=~"emerg|alert|crit|err"}"#;
 
 #[derive(Clone)]
@@ -468,5 +486,38 @@ impl ServerHandler for Pythia {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("pythia", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `!=` substring that ERROR_FILTER excludes on.
+    fn excluded() -> &'static str {
+        ERROR_FILTER
+            .split(r#"!= ""#)
+            .nth(1)
+            .unwrap()
+            .trim_end_matches('"')
+    }
+
+    #[test]
+    fn error_filter_excludes_loki_logging_its_own_query() {
+        // Captured from Loki on 2026-11-14: logfmt escapes the quotes, so the
+        // exclusion must not depend on them.
+        let logged = r#"level=info caller=metrics.go:237 component=frontend query="sum by (namespace, app) (count_over_time({namespace=~\".+\"} |~ \"(?i)(error|exception|panic|fatal|fail)\" [24h]))" status=200"#;
+        assert!(logged.contains(excluded()));
+    }
+
+    #[test]
+    fn error_filter_keeps_real_errors() {
+        for line in [
+            "level=error msg=\"connection refused\"",
+            "ERROR java.lang.NullPointerException",
+            "panic: runtime error: index out of range",
+        ] {
+            assert!(!line.contains(excluded()), "{line}");
+        }
     }
 }
