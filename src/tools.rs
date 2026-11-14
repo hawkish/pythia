@@ -23,7 +23,7 @@ use crate::time::{parse_timestamp, Range, Since};
 pub const INSTRUCTIONS: &str = r#"pythia reads the home k3s cluster's logs from Loki. Every tool is read-only.
 
 Streams and their labels:
-- Pod logs: namespace, pod, container, node, app (app is app.kubernetes.io/name and can be missing).
+- Pod logs: job="loki.source.kubernetes.pods", namespace, pod, container, node, app (app.kubernetes.io/name, can be missing), plus instance ("namespace/pod:container"), service_name and detected_level (Loki's guess at the line's level: info, warn, error, ...).
 - Each node's systemd journal: job="systemd-journal", unit, level (emerg|alert|crit|err|warning|notice|info|debug), node.
 
 Starter selectors:

@@ -237,9 +237,12 @@ impl Loki {
         let mut params = range_params(range);
         params.push(("query", selector.to_string()));
         params.push(("limit", limit.to_string()));
+        // aggregateBy=series with targetLabels groups by those labels'
+        // *values* (bytes per namespace). aggregateBy=labels would group by
+        // label *name* instead, returning one useless {namespace=""} row.
+        params.push(("aggregateBy", "series".to_string()));
         if !by.is_empty() {
             params.push(("targetLabels", by.join(",")));
-            params.push(("aggregateBy", "labels".to_string()));
         }
         let data: RawQuery = self
             .call(

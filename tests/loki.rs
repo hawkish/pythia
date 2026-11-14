@@ -130,3 +130,26 @@ fn https_is_refused_up_front_since_the_binary_has_no_tls() {
     assert!(Loki::new("https://loki.example", None).is_err());
     assert!(Loki::new("not a url", None).is_err());
 }
+
+#[tokio::test]
+async fn volume_groups_by_label_values_not_label_names() {
+    let loki = MockServer::start().await;
+    Mock::given(path("/loki/api/v1/index/volume"))
+        .and(query_param("aggregateBy", "series"))
+        .and(query_param("targetLabels", "namespace"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {"resultType": "vector", "result": [
+                {"metric": {"namespace": "argocd"}, "value": [1794657600, "842618"]}
+            ]}
+        })))
+        .mount(&loki)
+        .await;
+    let client = Loki::new(&loki.uri(), None).unwrap();
+    let rows = client
+        .volume(r#"{namespace=~".+"}"#, range(), &["namespace".into()], 10)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].labels["namespace"], "argocd");
+    assert_eq!(rows[0].points[0].1, 842_618.0);
+}
