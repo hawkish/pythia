@@ -1,6 +1,6 @@
 [package]
 name = "pythia"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "A read-only MCP server that lets Claude troubleshoot a cluster through Loki"
 repository = "https://github.com/hawkish/pythia"
