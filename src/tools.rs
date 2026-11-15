@@ -41,9 +41,9 @@ Time ranges default to the last hour. Pass since ("30m", "6h", "2d") or RFC 3339
 pub struct TimeArgs {
     /// How far back from `end` to look: a number and a unit (s, m, h, d, w), like "30m" or "6h". Default "1h". Ignored when `start` is given.
     pub since: Option<String>,
-    /// Range start, RFC 3339 (2026-11-14T16:00:00Z) or Unix nanoseconds.
+    /// Range start, RFC 3339 (2026-11-14T16:00:00Z) or Unix nanoseconds. A cursor from a forward result goes here.
     pub start: Option<String>,
-    /// Range end (exclusive), RFC 3339 or Unix nanoseconds. Default now. A cursor from a previous result goes here.
+    /// Range end (exclusive), RFC 3339 or Unix nanoseconds. Default now. A cursor from a backward result goes here.
     pub end: Option<String>,
 }
 
@@ -188,7 +188,7 @@ pub struct ContextArgs {
     pub selector: String,
     /// The line's timestamp, exactly as a previous result printed it (RFC 3339 or Unix nanoseconds).
     pub timestamp: String,
-    /// Lines to show before the timestamp, including the line itself. Default 20.
+    /// Lines to show up to the timestamp, counting the line itself and any other line logged at the same instant. Default 20.
     #[serde(default, deserialize_with = "lenient::usize")]
     pub before: Option<usize>,
     /// Lines to show after it. Default 20.
@@ -555,7 +555,7 @@ impl Pythia {
     }
 
     #[tool(
-        description = "Run a LogQL log query and return matching lines, newest first by default. Build the selector from labels that error_summary, series or labels printed; don't guess label names. Shared labels are printed once and each stream gets a handle (s1, s2, ...). When the result says \"More may exist\", repeat the call with end set to the cursor it gives.",
+        description = "Run a LogQL log query and return matching lines, newest first by default. Build the selector from labels that error_summary, series or labels printed; don't guess label names. Shared labels are printed once and each stream gets a handle (s1, s2, ...). When the result says \"More may exist\", repeat the call with the start or end value it gives (start when reading forward, end when reading backward).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn query_logs(
