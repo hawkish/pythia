@@ -1,0 +1,11 @@
+Generated with the built-in image_gen tool.
+
+Use case: logo-brand
+Asset type: repository logo, transparent PNG
+Primary request: Design a refined, distinctive logo for "pythia", a small Rust MCP server that helps AI diagnose cluster failures by reading Loki logs. The name evokes the oracle at Delphi; the product finds meaningful signals in many log streams.
+Subject: A bold minimal oracle eye built from a few horizontal log-stream strokes, with a single warm amber circular pupil representing the discovered signal. Resolve the eye into a compact, memorable geometric silhouette. Pair the emblem with the exact lowercase wordmark "pythia" to its right.
+Style/medium: Flat vector-like brand design, crisp contours, restrained geometry, professional open-source developer infrastructure identity.
+Composition/framing: One horizontal logo lockup only, emblem left, wordmark right; generous clear space, no other elements.
+Color palette: Medium deep teal for the emblem and wordmark, warm amber for the pupil; choose teal with sufficient visibility on both white and near-black backgrounds.
+Text (verbatim): "pythia", highly legible lowercase contemporary sans-serif, carefully spaced.
+Constraints: Genuinely transparent background. Solid flat colors, no gradients, no shadows, no texture, no mockup, no tagline, no extra text, no decorative stars, no detailed illustration. Strong silhouette that remains recognizable at small size.

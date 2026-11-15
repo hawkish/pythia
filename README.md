@@ -1,5 +1,7 @@
 # pythia
 
+<img src="assets/pythia-logo.png" alt="Pythia: an oracle eye formed from log streams, with an amber pupil" width="480">
+
 pythia gives Claude Code read-only access to the logs in any cluster where Alloy ships logs into
 Loki. It's an [MCP](https://modelcontextprotocol.io) server that puts Loki's query API behind nine
 tools, so Claude can answer "why is rabbitmq-1 restarting?" without you pasting logs from Grafana.
