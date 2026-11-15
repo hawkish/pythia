@@ -156,7 +156,10 @@ pub struct PatternsArgs {
     pub time: TimeArgs,
 }
 
+/// Unknown fields are refused so that a caller still sending the removed
+/// `namespace` argument gets an error instead of a silently unfiltered result.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorSummaryArgs {
     /// How far back to look: a number and a unit, like "1h" or "1d". Default "1h".
     pub since: Option<String>,
@@ -174,32 +177,47 @@ macro_rules! error_words {
     };
 }
 
-/// Matches a line where Loki logs a query it ran. It goes into LogQL as a raw
-/// string in backticks, so the regex needs no escaping.
-macro_rules! loki_query_log {
+/// Matches lines that contain an error word but report no error. It goes into
+/// LogQL as a raw string in backticks, so the regex needs no escaping. Each
+/// alternative is pinned to the caller or message that logs it, so the same
+/// component's real errors still count:
+/// - Loki logging a query it ran (`metrics.go`, `engine.go`, `roundtrip.go`
+///   at info, carrying `query=`), when the query mentions "error" or "fail".
+/// - Loki's ingester logging a stream it flushed, quoting labels such as
+///   `level="error"`.
+/// - Loki's querier when a query ends, which every error_summary call
+///   causes: the scheduler connection closes with `err=EOF` or
+///   `context canceled`. Without this, each call adds to the next one's count.
+/// - Grafana's plugin update checker, whose info lines carry the empty field
+///   names `ErrorCode:` and `ErrorMessage:`.
+macro_rules! known_noise {
     () => {
-        r"level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query="
+        concat!(
+            r"level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query=",
+            r#"|level=info .*caller=flush\.go:[0-9]+ .*msg="flushing stream""#,
+            r#"|level=error .*caller=scheduler_processor\.go:[0-9]+ component=querier .*(err=EOF|desc = context canceled)"#,
+            r#"|level=info msg="flag evaluation succeeded""#,
+        )
     };
 }
 
 /// Case-insensitive on purpose: Go services log "error", Java ones "ERROR",
 /// Erlang ones "[error]", and missing one of them hides a whole namespace.
 ///
-/// Loki logs every query it runs, filter text included, so its query logs
-/// match the error words whenever someone searches for errors. Two
-/// exclusions keep them out:
-/// - The `!=` drops lines that quote this filter, wherever they come from.
-/// - The `!~` drops Loki's query-log lines (`metrics.go`, `engine.go` and
-///   `roundtrip.go` at info level, carrying `query=`), which catches other
-///   queries that mention "error" or "fail". Loki's real problems log at
-///   warn or error, so they still count.
+/// Two exclusions keep out lines that only look like errors:
+/// - The `!=` drops lines that quote this filter, wherever they come from,
+///   since Loki logs every query it runs, filter text included.
+/// - The `!~` drops `known_noise!`.
+///
+/// The level filter needs neither: a line it could count has no error word,
+/// and every noise line has one.
 const ERROR_FILTER: &str = concat!(
     r#"|~ "(?i)"#,
     error_words!(),
     r#"" != ""#,
     error_words!(),
     r#"" !~ `"#,
-    loki_query_log!(),
+    known_noise!(),
     "`"
 );
 
@@ -669,15 +687,21 @@ mod tests {
     /// Loki does. The test is built from the same macros as the filter.
     fn kept(line: &str) -> bool {
         let words = Regex::new(concat!("(?i)", error_words!())).unwrap();
-        let query_log = Regex::new(loki_query_log!()).unwrap();
-        words.is_match(line) && !line.contains(error_words!()) && !query_log.is_match(line)
+        let noise = Regex::new(known_noise!()).unwrap();
+        words.is_match(line) && !line.contains(error_words!()) && !noise.is_match(line)
     }
 
     #[test]
     fn error_filter_is_the_logql_the_tests_model() {
         assert_eq!(
             ERROR_FILTER,
-            r#"|~ "(?i)(error|exception|panic|fatal|fail)" != "(error|exception|panic|fatal|fail)" !~ `level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query=`"#
+            concat!(
+                r#"|~ "(?i)(error|exception|panic|fatal|fail)" != "(error|exception|panic|fatal|fail)" !~ `"#,
+                r"level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query=",
+                r#"|level=info .*caller=flush\.go:[0-9]+ .*msg="flushing stream""#,
+                r#"|level=error .*caller=scheduler_processor\.go:[0-9]+ component=querier .*(err=EOF|desc = context canceled)"#,
+                r#"|level=info msg="flag evaluation succeeded"`"#,
+            )
         );
     }
 
@@ -697,6 +721,20 @@ mod tests {
             r#"level=info ts=2026-11-15T11:02:46.197545763Z caller=metrics.go:237 component=frontend org_id=fake latency=fast query="{app=\"pythia\"} |~ \"(?i)(error|fail|panic)\"" query_hash=3248050525 query_type=filter status=200 limit=3 returned_lines=0"#,
             r#"level=info ts=2026-11-15T11:02:46.196490480Z caller=engine.go:274 component=querier org_id=fake msg="executing query" query="{app=\"pythia\"} |~ \"(?i)(error|fail|panic)\"" query_hash=3248050525 type=range length=12m13.815848985s step=14s"#,
             r#"level=info ts=2026-11-15T11:06:37.518314687Z caller=roundtrip.go:415 org_id=fake msg="executing query" type=range query="{app=\"loki\"} |~ \"(?i)(error|fail)\"" start=2026-11-15T10:36:37.5098153Z end=2026-11-15T11:06:37.5098153Z"#,
+        ] {
+            assert!(!kept(logged), "{logged}");
+        }
+    }
+
+    #[test]
+    fn error_filter_excludes_noise_from_loki_and_grafana() {
+        // Captured on 2026-11-15. The scheduler lines are what Loki's querier
+        // logs each time one of error_summary's own queries finishes.
+        for logged in [
+            r#"level=info ts=2026-11-15T11:33:07.399532267Z caller=flush.go:305 component=ingester msg="flushing stream" user=fake fp=8b9dbb42ddf74dd6 immediate=false num_chunks=1 total_comp="69 B" avg_comp="69 B" total_uncomp="10 kB" avg_uncomp="10 kB" idle=1 labels="{job=\"systemd-journal\", level=\"error\", node=\"nixos\", service_name=\"systemd-journal\", unit=\"user@1000.service\"}""#,
+            r#"level=error ts=2026-11-15T12:29:26.593387491Z caller=scheduler_processor.go:172 component=querier org_id=fake msg="error notifying scheduler about finished query" err=EOF addr=10.42.1.136:9095"#,
+            r#"level=error ts=2026-11-15T12:29:26.593243627Z caller=scheduler_processor.go:110 component=querier msg="error processing requests from scheduler" err="rpc error: code = Canceled desc = context canceled" addr=10.42.1.136:9095"#,
+            r#"logger=plugins.update.checker t=2026-11-15T12:20:56.857555573Z level=info msg="flag evaluation succeeded" flag="{Value:false EvaluationDetails:{FlagKey:pluginsAutoUpdate FlagType:bool ResolutionDetail:{Variant:default Reason:STATIC ErrorCode: ErrorMessage: FlagMetadata:map[]}}}""#,
         ] {
             assert!(!kept(logged), "{logged}");
         }
@@ -828,6 +866,11 @@ mod tests {
             // Loki's own trouble logs at warn or error, so it still counts.
             r#"level=warn ts=2026-11-15T11:01:46.246736731Z caller=memberlist_client.go:700 phase=startup msg="joining memberlist cluster" err="Failed to resolve loki-memberlist.monitoring.svc.cluster.local""#,
             r#"level=error ts=2026-11-15T11:05:00Z caller=metrics.go:237 component=querier msg="query failed" query="{app=\"x\"}" status=500"#,
+            // The querier's scheduler errors count unless the query merely ended.
+            r#"level=error ts=2026-11-15T12:00:00Z caller=scheduler_processor.go:110 component=querier msg="error processing requests from scheduler" err="rpc error: code = Unavailable desc = connection refused" addr=10.42.1.136:9095"#,
+            // Other flushes and flag evaluations still count when they fail.
+            r#"level=error ts=2026-11-15T12:00:00Z caller=flush.go:180 component=ingester msg="failed to flush" err="context deadline exceeded""#,
+            r#"logger=plugins.update.checker t=2026-11-15T12:00:00Z level=error msg="flag evaluation failed" error="timeout""#,
         ] {
             assert!(kept(line), "{line}");
         }

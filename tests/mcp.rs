@@ -219,3 +219,22 @@ async fn a_bad_duration_is_explained_before_loki_is_asked() {
     );
     assert!(loki.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn error_summary_refuses_the_removed_namespace_argument() {
+    let loki = MockServer::start().await;
+    let client = Client::connect(&start(&loki).await).await;
+    let resp = client
+        .post(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "error_summary", "arguments": {"namespace": "monitoring"}}
+        }))
+        .await;
+    let msg = message(resp).await;
+    let text = msg.to_string();
+    assert!(
+        text.contains("unknown field `namespace`") && text.contains("selector"),
+        "{msg}"
+    );
+    assert!(loki.received_requests().await.unwrap().is_empty());
+}
