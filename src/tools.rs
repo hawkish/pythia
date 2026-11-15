@@ -188,6 +188,8 @@ macro_rules! error_words {
 /// - Loki's querier when a query ends, which every error_summary call
 ///   causes: the scheduler connection closes with `err=EOF` or
 ///   `context canceled`. Without this, each call adds to the next one's count.
+/// - Loki closing a cancelled query's iterators (`errors.go`,
+///   `message="closing iterator"` with `context canceled`).
 /// - Grafana's plugin update checker, whose info lines carry the empty field
 ///   names `ErrorCode:` and `ErrorMessage:`.
 macro_rules! known_noise {
@@ -196,6 +198,7 @@ macro_rules! known_noise {
             r"level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query=",
             r#"|level=info .*caller=flush\.go:[0-9]+ .*msg="flushing stream""#,
             r#"|level=error .*caller=scheduler_processor\.go:[0-9]+ component=querier .*(err=EOF|desc = context canceled)"#,
+            r#"|level=error .*caller=errors\.go:[0-9]+ .*message="closing iterator" error="context canceled""#,
             r#"|level=info msg="flag evaluation succeeded""#,
         )
     };
@@ -700,6 +703,7 @@ mod tests {
                 r"level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query=",
                 r#"|level=info .*caller=flush\.go:[0-9]+ .*msg="flushing stream""#,
                 r#"|level=error .*caller=scheduler_processor\.go:[0-9]+ component=querier .*(err=EOF|desc = context canceled)"#,
+                r#"|level=error .*caller=errors\.go:[0-9]+ .*message="closing iterator" error="context canceled""#,
                 r#"|level=info msg="flag evaluation succeeded"`"#,
             )
         );
@@ -734,6 +738,7 @@ mod tests {
             r#"level=info ts=2026-11-15T11:33:07.399532267Z caller=flush.go:305 component=ingester msg="flushing stream" user=fake fp=8b9dbb42ddf74dd6 immediate=false num_chunks=1 total_comp="69 B" avg_comp="69 B" total_uncomp="10 kB" avg_uncomp="10 kB" idle=1 labels="{job=\"systemd-journal\", level=\"error\", node=\"nixos\", service_name=\"systemd-journal\", unit=\"user@1000.service\"}""#,
             r#"level=error ts=2026-11-15T12:29:26.593387491Z caller=scheduler_processor.go:172 component=querier org_id=fake msg="error notifying scheduler about finished query" err=EOF addr=10.42.1.136:9095"#,
             r#"level=error ts=2026-11-15T12:29:26.593243627Z caller=scheduler_processor.go:110 component=querier msg="error processing requests from scheduler" err="rpc error: code = Canceled desc = context canceled" addr=10.42.1.136:9095"#,
+            r#"level=error ts=2026-11-15T12:37:26.49052586Z caller=errors.go:26 org_id=fake message="closing iterator" error="context canceled""#,
             r#"logger=plugins.update.checker t=2026-11-15T12:20:56.857555573Z level=info msg="flag evaluation succeeded" flag="{Value:false EvaluationDetails:{FlagKey:pluginsAutoUpdate FlagType:bool ResolutionDetail:{Variant:default Reason:STATIC ErrorCode: ErrorMessage: FlagMetadata:map[]}}}""#,
         ] {
             assert!(!kept(logged), "{logged}");
@@ -868,6 +873,8 @@ mod tests {
             r#"level=error ts=2026-11-15T11:05:00Z caller=metrics.go:237 component=querier msg="query failed" query="{app=\"x\"}" status=500"#,
             // The querier's scheduler errors count unless the query merely ended.
             r#"level=error ts=2026-11-15T12:00:00Z caller=scheduler_processor.go:110 component=querier msg="error processing requests from scheduler" err="rpc error: code = Unavailable desc = connection refused" addr=10.42.1.136:9095"#,
+            // Closing an iterator still counts when it fails for another reason.
+            r#"level=error ts=2026-11-15T12:00:00Z caller=errors.go:26 org_id=fake message="closing iterator" error="unexpected EOF""#,
             // Other flushes and flag evaluations still count when they fail.
             r#"level=error ts=2026-11-15T12:00:00Z caller=flush.go:180 component=ingester msg="failed to flush" err="context deadline exceeded""#,
             r#"logger=plugins.update.checker t=2026-11-15T12:00:00Z level=error msg="flag evaluation failed" error="timeout""#,
