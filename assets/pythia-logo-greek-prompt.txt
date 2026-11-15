@@ -8,3 +8,10 @@ Change only the left emblem: replace the flowing eye with a refined geometric De
 Invariants: The wordmark "pythia" on the right must retain exactly the original font, letter shapes, weight, kerning, color, baseline, size, and proportions. Keep the original horizontal lockup and similar emblem footprint, alignment and spacing. Retain the deep teal and warm amber palette.
 Style: flat vector-like professional open-source logo, strong silhouette, generous negative space, readable at small sizes. No gradients, no textures, no 3D, no shadows, no mockup, no additional lettering, no border.
 Background: genuinely transparent, preserve alpha. Deliver one finished logo only.
+
+Revision with the built-in image_gen tool, using pythia-logo-greek.png as the edit target:
+
+Use case: precise-object-edit
+Edit target: attached existing Pythia logo.
+Remove ONLY the two dark teal curved smoke/vapor strokes immediately above the amber flame. Replace their pixels with genuine transparency. The amber flame itself must remain intact: it is a flame of enlightenment, clean and smokeless.
+Keep everything else exactly unchanged: the lowercase pythia wordmark, its font, kerning, size, color and location; the amber flame shape and position; the teal tripod and bowl; both laurel branches; the overall image size, spacing, alignment and transparent background. Do not redraw or restyle any other part. No added elements, no glow, no rays, no smoke.
