@@ -46,8 +46,44 @@
             };
             strictDeps = true;
           };
-          # Rebuilt only when Cargo.toml or Cargo.lock change.
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          # The dependencies don't depend on pythia's own version, but crane
+          # names the derivation after it and keeps it in the dummy Cargo.toml
+          # and Cargo.lock, so every release bump would rebuild all of them.
+          # Pin the name, drop the version from the cleaned Cargo.toml (cargo
+          # then reads it as 0.0.0), and rewrite pythia's entry in Cargo.lock to
+          # match. The lock is rewritten at evaluation time and the real one
+          # left out of the dummy's source, so no input carries the version.
+          depsVersion = "0.0.0";
+          depsCargoLock = pkgs.writeText "Cargo.lock" (
+            builtins.replaceStrings
+              [ "name = \"pythia\"\nversion = \"${version}\"" ]
+              [ "name = \"pythia\"\nversion = \"${depsVersion}\"" ]
+              (builtins.readFile ./Cargo.lock)
+          );
+          dummySrc = craneLib.mkDummySrc {
+            src = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./src
+                (nixpkgs.lib.fileset.maybeMissing ./tests)
+              ];
+            };
+            cargoLock = depsCargoLock;
+            cleanCargoTomlFilter = path: path != [ "package" "version" ] && craneLib.filters.cargoTomlDefault path;
+          };
+          # Rebuilt only when the dependencies in Cargo.toml or Cargo.lock change.
+          cargoArtifacts = craneLib.buildDepsOnly (
+            builtins.removeAttrs commonArgs [ "src" ]
+            // {
+              inherit dummySrc;
+              pname = "pythia";
+              version = depsVersion;
+              # From the real lock: vendoring skips pythia itself, so its
+              # version doesn't reach the vendored sources.
+              cargoVendorDir = craneLib.vendorCargoDeps { inherit (commonArgs) src; };
+            }
+          );
         in
         {
           pythia = craneLib.buildPackage (
