@@ -1057,6 +1057,7 @@ dependencies = [
  "axum",
  "clap",
  "jiff",
+ "regex",
  "reqwest",
  "rmcp",
  "schemars",

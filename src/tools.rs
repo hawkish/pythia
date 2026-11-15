@@ -178,18 +178,33 @@ macro_rules! error_words {
     };
 }
 
+/// Matches a line where Loki logs a query it ran. It goes into LogQL as a raw
+/// string in backticks, so the regex needs no escaping.
+macro_rules! loki_query_log {
+    () => {
+        r"level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query="
+    };
+}
+
 /// Case-insensitive on purpose: Go services log "error", Java ones "ERROR",
 /// Erlang ones "[error]", and missing one of them hides a whole namespace.
 ///
-/// The `!=` drops lines that quote this filter. Loki logs every query it
-/// runs, filter text included, so without it each call would find its own
-/// query logs and report them as the newest errors.
+/// Loki logs every query it runs, filter text included, so its query logs
+/// match the error words whenever someone searches for errors. Two
+/// exclusions keep them out:
+/// - The `!=` drops lines that quote this filter, wherever they come from.
+/// - The `!~` drops Loki's query-log lines (`metrics.go`, `engine.go` and
+///   `roundtrip.go` at info level, carrying `query=`), which catches other
+///   queries that mention "error" or "fail". Loki's real problems log at
+///   warn or error, so they still count.
 const ERROR_FILTER: &str = concat!(
     r#"|~ "(?i)"#,
     error_words!(),
     r#"" != ""#,
     error_words!(),
-    r#"""#
+    r#"" !~ `"#,
+    loki_query_log!(),
+    "`"
 );
 const JOURNAL_ERRORS: &str = r#"{job="systemd-journal", level=~"emerg|alert|crit|err"}"#;
 
@@ -492,14 +507,22 @@ impl ServerHandler for Pythia {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regex::Regex;
 
-    /// The `!=` substring that ERROR_FILTER excludes on.
-    fn excluded() -> &'static str {
-        ERROR_FILTER
-            .split(r#"!= ""#)
-            .nth(1)
-            .unwrap()
-            .trim_end_matches('"')
+    /// Whether ERROR_FILTER keeps `line`, applying its three stages the way
+    /// Loki does. The test is built from the same macros as the filter.
+    fn kept(line: &str) -> bool {
+        let words = Regex::new(concat!("(?i)", error_words!())).unwrap();
+        let query_log = Regex::new(loki_query_log!()).unwrap();
+        words.is_match(line) && !line.contains(error_words!()) && !query_log.is_match(line)
+    }
+
+    #[test]
+    fn error_filter_is_the_logql_the_tests_model() {
+        assert_eq!(
+            ERROR_FILTER,
+            r#"|~ "(?i)(error|exception|panic|fatal|fail)" != "(error|exception|panic|fatal|fail)" !~ `level=info .*caller=(metrics|engine|roundtrip)\.go:[0-9]+ .*query=`"#
+        );
     }
 
     #[test]
@@ -507,7 +530,20 @@ mod tests {
         // Captured from Loki on 2026-11-14: logfmt escapes the quotes, so the
         // exclusion must not depend on them.
         let logged = r#"level=info caller=metrics.go:237 component=frontend query="sum by (namespace, app) (count_over_time({namespace=~\".+\"} |~ \"(?i)(error|exception|panic|fatal|fail)\" [24h]))" status=200"#;
-        assert!(logged.contains(excluded()));
+        assert!(!kept(logged));
+    }
+
+    #[test]
+    fn error_filter_excludes_loki_logging_other_error_queries() {
+        // Captured from Loki on 2026-11-15: ad-hoc queries that mention the
+        // error words but not the filter's exact alternation.
+        for logged in [
+            r#"level=info ts=2026-11-15T11:02:46.197545763Z caller=metrics.go:237 component=frontend org_id=fake latency=fast query="{app=\"pythia\"} |~ \"(?i)(error|fail|panic)\"" query_hash=3248050525 query_type=filter status=200 limit=3 returned_lines=0"#,
+            r#"level=info ts=2026-11-15T11:02:46.196490480Z caller=engine.go:274 component=querier org_id=fake msg="executing query" query="{app=\"pythia\"} |~ \"(?i)(error|fail|panic)\"" query_hash=3248050525 type=range length=12m13.815848985s step=14s"#,
+            r#"level=info ts=2026-11-15T11:06:37.518314687Z caller=roundtrip.go:415 org_id=fake msg="executing query" type=range query="{app=\"loki\"} |~ \"(?i)(error|fail)\"" start=2026-11-15T10:36:37.5098153Z end=2026-11-15T11:06:37.5098153Z"#,
+        ] {
+            assert!(!kept(logged), "{logged}");
+        }
     }
 
     #[test]
@@ -516,8 +552,11 @@ mod tests {
             "level=error msg=\"connection refused\"",
             "ERROR java.lang.NullPointerException",
             "panic: runtime error: index out of range",
+            // Loki's own trouble logs at warn or error, so it still counts.
+            r#"level=warn ts=2026-11-15T11:01:46.246736731Z caller=memberlist_client.go:700 phase=startup msg="joining memberlist cluster" err="Failed to resolve loki-memberlist.monitoring.svc.cluster.local""#,
+            r#"level=error ts=2026-11-15T11:05:00Z caller=metrics.go:237 component=querier msg="query failed" query="{app=\"x\"}" status=500"#,
         ] {
-            assert!(!line.contains(excluded()), "{line}");
+            assert!(kept(line), "{line}");
         }
     }
 }
