@@ -2,14 +2,15 @@
 //!
 //! Tools return `Result<String, String>`. rmcp turns the `Err` side into a
 //! tool result with `isError: true` rather than a JSON-RPC error, which is
-//! what lets Claude read Loki's parse error and fix its own query instead of
+//! what lets the model read Loki's parse error and fix its own query instead of
 //! seeing the call as a transport failure.
 
 use jiff::Timestamp;
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use rmcp::model::{Implementation, PromptMessage, Role, ServerCapabilities, ServerConfig};
+use rmcp::{prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router, ServerHandler};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -18,8 +19,10 @@ use crate::loki::{Direction, Entry, Labels, Loki, QueryResult, Sample, Stream};
 use crate::render::{self, Budget};
 use crate::time::{parse_timestamp, Range, Since};
 
-/// What Claude reads before its first call. It names no cluster's labels:
-/// Alloy configs differ, so Claude learns the real ones from error_summary's
+/// What the model reads before its first call, in clients that pass the
+/// instructions on; the `troubleshoot` prompt and the tool descriptions carry
+/// the same guidance for clients that don't. It names no cluster's labels:
+/// Alloy configs differ, so the model learns the real ones from error_summary's
 /// output and the label tools instead of guessing at them.
 pub const INSTRUCTIONS: &str = r#"pythia reads a cluster's logs from Loki. Every tool is read-only.
 
@@ -56,7 +59,47 @@ impl TimeArgs {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
+/// Argument parsers that forgive what weaker models send: a number as a
+/// string (`"50"`), or one string where a list is expected. The schemas stay
+/// strict, so a model that follows them never needs this.
+mod lenient {
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(usize),
+        String(String),
+    }
+
+    pub fn usize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+        match Option::<NumberOrString>::deserialize(d)? {
+            None => Ok(None),
+            Some(NumberOrString::Number(n)) => Ok(Some(n)),
+            Some(NumberOrString::String(s)) if s.trim().is_empty() => Ok(None),
+            Some(NumberOrString::String(s)) => s.trim().parse().map(Some).map_err(|_| {
+                serde::de::Error::custom(format!("expected a whole number, got {s:?}"))
+            }),
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    pub fn strings<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+        Ok(match Option::<OneOrMany>::deserialize(d)? {
+            None => None,
+            Some(OneOrMany::One(s)) => Some(vec![s]),
+            Some(OneOrMany::Many(v)) => Some(v),
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Order {
     /// Newest lines first. Use this to find what happened most recently.
@@ -64,6 +107,22 @@ pub enum Order {
     Backward,
     /// Oldest lines first. Use this to read an incident from its start.
     Forward,
+}
+
+/// By hand rather than derived, so "Forward" or "FORWARD" from a model that
+/// capitalises enum values works too.
+impl<'de> Deserialize<'de> for Order {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        match s.to_ascii_lowercase().as_str() {
+            "backward" => Ok(Order::Backward),
+            "forward" => Ok(Order::Forward),
+            _ => Err(serde::de::Error::invalid_value(
+                serde::de::Unexpected::Str(&s),
+                &"\"backward\" or \"forward\"",
+            )),
+        }
+    }
 }
 
 impl From<Order> for Direction {
@@ -104,6 +163,7 @@ pub struct QueryLogsArgs {
     /// A LogQL log query: a stream selector plus optional filters and parsers, like {namespace="argocd"} |= "error" or {app="grafana"} | json | level="error".
     pub query: String,
     /// Maximum lines to return. Default 100; values above the server's cap are lowered to it.
+    #[serde(default, deserialize_with = "lenient::usize")]
     pub limit: Option<usize>,
     /// backward (newest first, default) or forward (oldest first).
     #[serde(default)]
@@ -129,8 +189,10 @@ pub struct ContextArgs {
     /// The line's timestamp, exactly as a previous result printed it (RFC 3339 or Unix nanoseconds).
     pub timestamp: String,
     /// Lines to show before the timestamp, including the line itself. Default 20.
+    #[serde(default, deserialize_with = "lenient::usize")]
     pub before: Option<usize>,
     /// Lines to show after it. Default 20.
+    #[serde(default, deserialize_with = "lenient::usize")]
     pub after: Option<usize>,
     /// How far to look on each side for those lines. Default "1h".
     pub window: Option<String>,
@@ -141,8 +203,10 @@ pub struct VolumeArgs {
     /// A stream selector, like {namespace=~".+"} for every pod, or {job="systemd-journal"}.
     pub selector: String,
     /// Labels to aggregate by, like ["namespace"] or ["namespace", "app"]. Default: per stream.
+    #[serde(default, deserialize_with = "lenient::strings")]
     pub by: Option<Vec<String>>,
     /// Maximum rows. Default 20.
+    #[serde(default, deserialize_with = "lenient::usize")]
     pub limit: Option<usize>,
     #[serde(flatten)]
     pub time: TimeArgs,
@@ -166,6 +230,7 @@ pub struct ErrorSummaryArgs {
     /// Only count streams matching this stream selector, like {namespace="rabbitmq"} or {service_name="systemd-journal"}. Default: every stream.
     pub selector: Option<String>,
     /// Leave out streams matching any of these stream selectors, like ["{service_name=\"grafana\"}"]. A stream is left out only when it matches every matcher of one selector.
+    #[serde(default, deserialize_with = "lenient::strings")]
     pub exclude: Option<Vec<String>>,
 }
 
@@ -240,6 +305,38 @@ const LEVEL_FILTER: &str = concat!(
 /// without knowing how a cluster labels its logs.
 const EVERY_STREAM: &str = r#"{service_name=~".+"}"#;
 
+/// Loki 3's per-line level. It's structured metadata, so a stream selector
+/// can't match it, though every log result prints it beside the stream labels.
+const DETECTED_LEVEL: &str = "detected_level";
+
+/// A selector copied from printed labels, made into a query Loki can run:
+/// `detected_level` matchers move out of the braces into a label filter.
+/// Without this, copying "every label printed", as `context` asks, matches
+/// nothing.
+fn stream_query(sel: &str) -> Result<String, String> {
+    // Anything that isn't a plain selector goes to Loki as written, so Loki
+    // explains what's wrong with it.
+    let Ok(matchers) = parse_selector(sel) else {
+        return Ok(sel.to_string());
+    };
+    let (level, stream): (Vec<_>, Vec<_>) = matchers.iter().partition(|m| m.name == DETECTED_LEVEL);
+    if level.is_empty() {
+        return Ok(sel.to_string());
+    }
+    if stream.is_empty() {
+        return Err(format!(
+            "{sel:?} needs at least one stream label besides detected_level, like service_name"
+        ));
+    }
+    let join = |ms: &[&Matcher]| -> Vec<String> {
+        ms.iter()
+            .map(|m| format!("{}{}{}", m.name, m.op, m.value))
+            .collect()
+    };
+    let filters: String = join(&level).iter().map(|f| format!(" | {f}")).collect();
+    Ok(format!("{{{}}}{filters}", join(&stream).join(", ")))
+}
+
 /// One `label op "value"` matcher of a stream selector.
 #[derive(Debug, PartialEq)]
 struct Matcher<'a> {
@@ -252,7 +349,7 @@ struct Matcher<'a> {
 
 /// Splits a stream selector like `{a="x", b=~"y.*"}` into its matchers.
 fn parse_selector(sel: &str) -> Result<Vec<Matcher<'_>>, String> {
-    let bad = |why: &str| format!("exclude {sel:?} isn't a stream selector: {why}");
+    let bad = |why: &str| format!("{sel:?} isn't a stream selector: {why}");
     let inner = sel
         .trim()
         .strip_prefix('{')
@@ -356,10 +453,14 @@ fn merge_counts(parts: Vec<Vec<Sample>>) -> Vec<Sample> {
         .collect()
 }
 
-/// The newest `n` lines across both filters' results.
+/// The newest `n` lines across both filters' results, under the same labels
+/// the ranking prints. Loki adds `detected_level` to every line it returns,
+/// but it's structured metadata, not a stream label: a model that copies it
+/// into a selector finds nothing.
 fn newest_lines(parts: Vec<Vec<Stream>>, n: usize) -> Vec<Stream> {
     let mut streams: BTreeMap<Labels, Vec<Entry>> = BTreeMap::new();
-    for s in parts.into_iter().flatten() {
+    for mut s in parts.into_iter().flatten() {
+        s.labels.remove(DETECTED_LEVEL);
         streams.entry(s.labels).or_default().extend(s.entries);
     }
     let mut all: Vec<_> = streams
@@ -385,15 +486,23 @@ pub struct Pythia {
     loki: Loki,
     budget: Budget,
     tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
 }
 
 #[tool_router]
 impl Pythia {
     pub fn new(loki: Loki, budget: Budget) -> Self {
+        let mut tool_router = Self::tool_router();
+        for route in tool_router.map.values_mut() {
+            let mut schema = (*route.attr.input_schema).clone();
+            crate::schema::portable(&mut schema);
+            route.attr.input_schema = schema.into();
+        }
         Pythia {
             loki,
             budget,
-            tool_router: Self::tool_router(),
+            tool_router,
+            prompt_router: Self::prompt_router(),
         }
     }
 
@@ -427,7 +536,7 @@ impl Pythia {
     }
 
     #[tool(
-        description = "List the streams (unique label sets) that match a selector in the time range, like every pod and container in a namespace.",
+        description = "List the streams (unique label sets) that match a selector in the time range, like every pod and container in a namespace. Copy a stream's labels from here into other tools' selectors.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn series(&self, Parameters(args): Parameters<SeriesArgs>) -> Result<String, String> {
@@ -446,7 +555,7 @@ impl Pythia {
     }
 
     #[tool(
-        description = "Run a LogQL log query and return matching lines, newest first by default. Shared labels are printed once and each stream gets a handle (s1, s2, ...). When the result says \"More may exist\", repeat with the cursor it gives to page further.",
+        description = "Run a LogQL log query and return matching lines, newest first by default. Build the selector from labels that error_summary, series or labels printed; don't guess label names. Shared labels are printed once and each stream gets a handle (s1, s2, ...). When the result says \"More may exist\", repeat the call with end set to the cursor it gives.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn query_logs(
@@ -496,10 +605,11 @@ impl Pythia {
     }
 
     #[tool(
-        description = "Show the lines just before and after one log line in the same stream, to see what led up to an error. Pass the line's timestamp and its stream's full label set.",
+        description = "Show the lines just before and after one log line in the same stream, to see what led up to an error. Pass the line's timestamp exactly as a result printed it, and every label printed for its stream as the selector.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn context(&self, Parameters(args): Parameters<ContextArgs>) -> Result<String, String> {
+        let selector = stream_query(&args.selector)?;
         let at = parse_timestamp(&args.timestamp).map_err(|e| e.to_string())?;
         let window = Since::parse(args.window.as_deref().unwrap_or("1h"))
             .map_err(|e| e.to_string())?
@@ -522,13 +632,13 @@ impl Pythia {
 
         let (lead, tail) = tokio::join!(
             self.loki
-                .query_range(&args.selector, lead, before, Direction::Backward, None),
+                .query_range(&selector, lead, before, Direction::Backward, None),
             async {
                 if after == 0 {
                     return Ok(QueryResult::Streams(vec![]));
                 }
                 self.loki
-                    .query_range(&args.selector, tail, after, Direction::Forward, None)
+                    .query_range(&selector, tail, after, Direction::Forward, None)
                     .await
             },
         );
@@ -589,7 +699,7 @@ impl Pythia {
     }
 
     #[tool(
-        description = "The place to start troubleshooting: ranks every stream by its error lines, with each stream's full labels, and shows the newest few error lines. Narrow it with selector, and drop known noise with exclude.",
+        description = "Start here when troubleshooting: ranks every stream by its error lines, with each stream's full labels, and shows the newest few error lines. Call it with no arguments first. Narrow it with selector, and drop known noise with exclude. Use the labels it prints as selectors for the other tools.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn error_summary(
@@ -667,17 +777,35 @@ impl Pythia {
     }
 }
 
+/// The server instructions again, as a prompt: some clients show the model
+/// prompts but never the instructions.
+#[prompt_router]
+impl Pythia {
+    #[prompt(
+        description = "How to troubleshoot a cluster with pythia's tools: where to start and how to narrow down."
+    )]
+    async fn troubleshoot(&self) -> Vec<PromptMessage> {
+        vec![PromptMessage::new_text(Role::User, INSTRUCTIONS)]
+    }
+}
+
 /// How many of the newest error lines error_summary shows.
 const NEWEST: usize = 10;
 
 #[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for Pythia {
     fn get_info(&self) -> ServerConfig {
         // rmcp's default identity is built from its own crate's env, so it
         // would announce itself as "rmcp" without this.
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("pythia", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("pythia", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 }
 
@@ -855,6 +983,39 @@ mod tests {
             .collect();
         assert_eq!(lines, ["a@9", "a@7", "c@8"]);
         assert!(newest_lines(vec![vec![], vec![]], 3).is_empty());
+    }
+
+    #[test]
+    fn detected_level_moves_out_of_a_copied_selector() {
+        assert_eq!(
+            stream_query(r#"{detected_level="info", job="systemd-journal", unit="k3s.service"}"#)
+                .unwrap(),
+            r#"{job="systemd-journal", unit="k3s.service"} | detected_level="info""#
+        );
+        for as_is in [
+            r#"{namespace="rabbitmq", pod="rabbitmq-1"}"#,
+            r#"{app="x"} |= "y""#,
+        ] {
+            assert_eq!(stream_query(as_is).unwrap(), as_is);
+        }
+        assert!(stream_query(r#"{detected_level="info"}"#)
+            .unwrap_err()
+            .contains("besides detected_level"));
+    }
+
+    #[test]
+    fn newest_lines_prints_the_labels_the_ranking_prints() {
+        let got = newest_lines(
+            vec![vec![Stream {
+                labels: set(&[("detected_level", "info"), ("unit", "k3s.service")]),
+                entries: vec![Entry {
+                    ts: ts(1),
+                    line: "x".into(),
+                }],
+            }]],
+            3,
+        );
+        assert_eq!(got[0].labels, set(&[("unit", "k3s.service")]));
     }
 
     #[test]

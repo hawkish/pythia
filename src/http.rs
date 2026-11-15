@@ -22,7 +22,7 @@ pub fn router(pythia: Pythia, token: String, shutdown: CancellationToken) -> Rou
         // 192.168.1.10:30310 or a pod IP, and the bearer token is what keeps
         // a rebinding page out: a browser can't attach it.
         .disable_allowed_hosts()
-        // Still on for the legacy protocol, so a Claude Code that hasn't
+        // Still on for the legacy protocol, so an MCP client that hasn't
         // moved to 2026-07-28 gets its Mcp-Session-Id; newer clients are
         // served statelessly whatever this says.
         .with_legacy_session_mode(true)

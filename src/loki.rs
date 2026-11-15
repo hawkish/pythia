@@ -19,7 +19,7 @@ pub type Labels = BTreeMap<String, String>;
 #[derive(Debug, thiserror::Error)]
 pub enum LokiError {
     /// Loki's 4xx body is the useful part: for a bad query it's the LogQL
-    /// parse error, which tells Claude exactly what to fix.
+    /// parse error, which tells the model exactly what to fix.
     #[error("Loki rejected the request ({status}): {body}")]
     Rejected { status: StatusCode, body: String },
     /// A 404 on an optional endpoint means the feature is off in this Loki,
@@ -111,7 +111,7 @@ impl Loki {
             base.set_path(&format!("{}/", base.path()));
         }
         let http = reqwest::Client::builder()
-            // A query Loki can't answer in this long is one Claude should
+            // A query Loki can't answer in this long is one the model should
             // narrow, not one worth holding a tool call open for.
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(5))
@@ -154,7 +154,7 @@ impl Loki {
         }
     }
 
-    /// The shared error mapping: 4xx is Claude's to fix, 5xx is Loki's.
+    /// The shared error mapping: 4xx is the caller's to fix, 5xx is Loki's.
     async fn call<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -190,7 +190,7 @@ impl Loki {
             params.push(("query", q.to_string()));
         }
         // Label names are [a-zA-Z_][a-zA-Z0-9_]*, so no escaping is needed;
-        // anything else is Claude's mistake and Loki says so.
+        // anything else is the caller's mistake and Loki says so.
         let path = format!("loki/api/v1/label/{name}/values");
         self.call(&path, &params, None).await
     }

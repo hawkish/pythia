@@ -1,4 +1,4 @@
-//! Time ranges as Claude writes them: `since: "2h"`, or explicit RFC 3339 bounds.
+//! Time ranges as a model writes them: `since: "2h"`, or explicit RFC 3339 bounds.
 //!
 //! Loki is sent integer nanoseconds, never RFC 3339. Its parser accepts both,
 //! but nanoseconds are what a log line's own timestamp is, so a paging cursor
@@ -60,7 +60,7 @@ impl Since {
 }
 
 /// Accepts RFC 3339, or bare Unix nanoseconds: the latter is how pythia prints
-/// a cursor, so Claude can paste one straight back.
+/// a cursor, so the model can paste one straight back.
 pub fn parse_timestamp(text: &str) -> Result<Timestamp, TimeError> {
     let text = text.trim();
     if let Ok(nanos) = text.parse::<i128>() {

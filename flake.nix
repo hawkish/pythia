@@ -1,5 +1,5 @@
 {
-  description = "pythia - a read-only MCP server that lets Claude troubleshoot a cluster through Loki";
+  description = "pythia - a read-only MCP server that lets any MCP client troubleshoot a cluster through Loki";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -93,7 +93,7 @@
               # The test check below runs them, against the same dependencies.
               doCheck = false;
               meta = {
-                description = "Read-only MCP server that lets Claude troubleshoot a cluster through Loki";
+                description = "Read-only MCP server that lets any MCP client troubleshoot a cluster through Loki";
                 homepage = "https://github.com/hawkish/pythia";
                 mainProgram = "pythia";
               };

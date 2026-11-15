@@ -1,7 +1,7 @@
 //! Turns Loki results into compact text for a model's context window.
 //!
 //! Loki's JSON repeats every label on every stream and nests lines two levels
-//! deep. For Claude that's mostly noise: the labels shared by every stream
+//! deep. For a model that's mostly noise: the labels shared by every stream
 //! are printed once, each stream gets a short handle, and lines come out in
 //! time order with their handle, so a page of logs costs roughly what the
 //! lines themselves do. Every renderer stops at the caps in [`Budget`] and
@@ -15,7 +15,7 @@ use jiff::Timestamp;
 use crate::loki::{Direction, Labels, Pattern, Sample, Stream};
 
 /// One log line can be a 40 KB JSON blob or a stack trace; past this it's
-/// cheaper for Claude to narrow the query than to read the rest.
+/// cheaper for the model to narrow the query than to read the rest.
 pub const MAX_LINE_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -129,7 +129,7 @@ pub fn streams(
     }
     let budget_hit = kept < returned;
     if budget_hit || returned >= requested {
-        // The last line printed is the edge of what Claude has seen. `end` is
+        // The last line printed is the edge of what the model has seen. `end` is
         // exclusive in Loki, so the next page starts right past it.
         let edge = lines[kept - 1].0;
         let why = if budget_hit {

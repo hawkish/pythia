@@ -2,12 +2,14 @@
 
 <img src="assets/pythia-logo-greek.png" alt="Pythia: a Delphic tripod with an amber flame, framed by laurel branches" width="480">
 
-pythia gives Claude Code read-only access to the logs in any cluster where Alloy ships logs into
+pythia gives your AI agent read-only access to the logs in any cluster where Alloy ships logs into
 Loki. It's an [MCP](https://modelcontextprotocol.io) server that puts Loki's query API behind nine
-tools, so Claude can answer "why is rabbitmq-1 restarting?" without you pasting logs from Grafana.
+tools, so the agent can answer "why is rabbitmq-1 restarting?" without you pasting logs from
+Grafana. It works with any MCP client and any model that can call tools: Claude Code, opencode,
+Codex, VS Code, and others.
 
 pythia doesn't need to know how your cluster labels its logs. It reads streams as they appear in
-Loki and ranks them by errors. Each stream's own labels then tell Claude which pod, container,
+Loki and ranks them by errors. Each stream's own labels then tell the model which pod, container,
 node, or systemd unit is in trouble. It's a single Rust binary built on the official
 [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) SDK. For the original design, see
 [plan.md](plan.md).
@@ -16,10 +18,15 @@ pythia needs Loki 3.0 or later, with service-name and log-level detection on. Bo
 default. Loki adds a `service_name` label to every stream and a `detected_level` to every line, and
 pythia relies on both to find errors without assuming any labels of its own.
 
-## Connect Claude Code
+## Connect a client
 
-Deploy pythia in your cluster with `pythia serve` (see [Run it](#run-it)), expose its port, and
-add it once for your user. Replace the address with your own:
+Deploy pythia in your cluster with `pythia serve` (see [Run it](#run-it)), and expose its port.
+Every client then needs the same two things: the URL of the Streamable HTTP endpoint, like
+`http://192.168.1.10:30310/mcp`, and an `Authorization: Bearer <token>` header. Replace the address
+with your own in the examples that follow, and keep the token in the `PYTHIA_TOKEN` environment
+variable rather than in a config file.
+
+**Claude Code.** Add pythia once for your user:
 
 ```bash
 claude mcp add --transport http --scope user pythia http://192.168.1.10:30310/mcp \
@@ -29,7 +36,60 @@ claude mcp add --transport http --scope user pythia http://192.168.1.10:30310/mc
 The single quotes keep `${PYTHIA_TOKEN}` literal in `~/.claude.json`. Claude Code expands it from
 the environment at startup, so after you rotate the token, you only need a new shell.
 
-Then ask Claude about the cluster. It starts with `error_summary` and narrows from there.
+**opencode.** In `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "pythia": {
+      "type": "remote",
+      "url": "http://192.168.1.10:30310/mcp",
+      "headers": { "Authorization": "Bearer {env:PYTHIA_TOKEN}" }
+    }
+  }
+}
+```
+
+**Codex CLI.** In `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.pythia]
+url = "http://192.168.1.10:30310/mcp"
+bearer_token_env_var = "PYTHIA_TOKEN"
+```
+
+**VS Code and GitHub Copilot.** In `.vscode/mcp.json`, which prompts for the token once and stores
+it encrypted:
+
+```json
+{
+  "inputs": [
+    { "type": "promptString", "id": "pythia-token", "description": "pythia token", "password": true }
+  ],
+  "servers": {
+    "pythia": {
+      "type": "http",
+      "url": "http://192.168.1.10:30310/mcp",
+      "headers": { "Authorization": "Bearer ${input:pythia-token}" }
+    }
+  }
+}
+```
+
+**Clients that can't send a header.** Bridge to stdio with
+[`mcp-remote`](https://www.npmjs.com/package/mcp-remote), which adds the header for them:
+
+```bash
+npx -y mcp-remote http://192.168.1.10:30310/mcp --allow-http \
+  --header "Authorization: Bearer ${PYTHIA_TOKEN}"
+```
+
+Or run `pythia stdio` on your machine against a port-forwarded Loki (see [Run it](#run-it)).
+
+Then ask about the cluster. The model starts with `error_summary` and narrows from there. Not
+every client shows the model the same things, so pythia gives that advice three ways: in its MCP
+instructions, in the tool descriptions, and as a `troubleshoot` prompt.
 
 ## Tools
 
@@ -51,8 +111,13 @@ labels that every stream shares once, gives each stream a handle like `s1`, and 
 time. A result stops at 500 lines or 64 KiB and ends with a cursor to continue. It never cuts
 silently, because a truncated result would read as "that's everything."
 
-Loki's errors come back as tool errors, not protocol errors. When a query is bad, Claude sees
+Loki's errors come back as tool errors, not protocol errors. When a query is bad, the model sees
 Loki's LogQL parse error and can fix the query itself.
+
+Tool schemas use only the JSON Schema that every model API accepts: plain `type`, `properties`,
+`items`, `enum`, and `required`, with no `$ref`, `oneOf`, nullable type lists, or custom formats.
+pythia also forgives the mistakes weaker models make most: a number sent as a string (`"50"`), one
+selector where a list is expected, or `"Forward"` for `forward`.
 
 `error_summary` counts a line as an error when it contains a word like "error", "panic", or "fail",
 or when Loki's `detected_level` rates it error or worse. The second test catches lines like a
@@ -62,7 +127,7 @@ streams. Pass `exclude`, a list of selectors like `["{service_name=\"grafana\"}"
 streams you know are noise. `error_summary` also ignores Loki's logs of the queries it runs. Loki
 logs every query, filter text included, so without this, any search for errors would find itself.
 
-The server's MCP instructions name no cluster's labels. Claude takes its selectors from the labels
+The server's MCP instructions name no cluster's labels. The model takes its selectors from the labels
 `error_summary` prints, or asks `labels` and `label_values`. That way, it doesn't guess at names
 like `job` or `container_name` that might not exist.
 
@@ -78,12 +143,22 @@ won't start without `PYTHIA_TOKEN`, so a missing Secret can't expose the logs. E
 however suits your cluster. The home cluster uses NodePort 30310. `/healthz` needs no
 token, so rotating the token can't send the kubelet into a restart loop.
 
-`pythia stdio` is for development. Claude Code starts the binary, and the binary reaches Loki
+`pythia stdio` is for development. Your MCP client starts the binary, and the binary reaches Loki
 through a port-forward, so you can try a change without deploying it:
 
 ```bash
 kubectl -n monitoring port-forward svc/loki 3100
 claude mcp add pythia-dev -e LOKI_URL=http://localhost:3100 -- ~/git/pythia/target/debug/pythia stdio
+```
+
+In opencode, the same server is a `local` entry:
+
+```json
+"pythia-dev": {
+  "type": "local",
+  "command": ["/path/to/pythia/target/debug/pythia", "stdio"],
+  "environment": { "LOKI_URL": "http://localhost:3100" }
+}
 ```
 
 Configure either mode with these environment variables:

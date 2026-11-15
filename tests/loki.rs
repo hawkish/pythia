@@ -60,7 +60,7 @@ async fn ranges_are_sent_as_nanoseconds_and_streams_decode() {
 }
 
 #[tokio::test]
-async fn a_logql_parse_error_comes_back_verbatim_for_claude_to_fix() {
+async fn a_logql_parse_error_comes_back_verbatim_for_the_model_to_fix() {
     let loki = MockServer::start().await;
     Mock::given(path("/loki/api/v1/query_range"))
         .respond_with(ResponseTemplate::new(400).set_body_string(

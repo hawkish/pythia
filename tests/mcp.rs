@@ -1,6 +1,6 @@
 //! pythia end to end: a real Streamable HTTP server on a random port, an MCP
 //! client speaking raw JSON-RPC, and a wiremock Loki behind it. This is the
-//! path Claude Code takes, auth included.
+//! path a remote MCP client takes, auth included.
 
 use pythia::loki::Loki;
 use pythia::render::Budget;
@@ -237,4 +237,101 @@ async fn error_summary_refuses_the_removed_namespace_argument() {
         "{msg}"
     );
     assert!(loki.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn every_tool_schema_is_in_the_subset_every_client_accepts() {
+    let loki = MockServer::start().await;
+    let client = Client::connect(&start(&loki).await).await;
+    let list = message(
+        client
+            .post(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .await,
+    )
+    .await;
+    for t in list["result"]["tools"].as_array().unwrap() {
+        let found = pythia::schema::non_portable(&t["inputSchema"]);
+        assert!(found.is_empty(), "{}: {found:?}", t["name"]);
+    }
+    let direction = &list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "query_logs")
+        .unwrap()["inputSchema"]["properties"]["direction"];
+    assert_eq!(direction["type"], "string", "{direction}");
+    assert_eq!(
+        direction["enum"],
+        json!(["backward", "forward"]),
+        "{direction}"
+    );
+}
+
+#[tokio::test]
+async fn arguments_the_way_weaker_models_send_them_still_work() {
+    let loki = MockServer::start().await;
+    Mock::given(path("/loki/api/v1/query_range"))
+        .and(wiremock::matchers::query_param("limit", "5"))
+        .and(wiremock::matchers::query_param("direction", "forward"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {"resultType": "streams", "result": []}
+        })))
+        .mount(&loki)
+        .await;
+    let client = Client::connect(&start(&loki).await).await;
+
+    // A number as a string, and an enum value capitalised.
+    let r = client
+        .call(
+            "query_logs",
+            json!({"query": r#"{namespace="x"}"#, "limit": "5", "direction": "Forward"}),
+        )
+        .await;
+    assert!(r["isError"].is_null() || r["isError"] == false, "{r}");
+
+    // One selector where a list is expected: error_summary still runs it.
+    let r = client
+        .call(
+            "error_summary",
+            json!({"exclude": r#"{service_name="grafana"}"#}),
+        )
+        .await;
+    assert!(r["isError"].is_null() || r["isError"] == false, "{r}");
+    let asked = loki.received_requests().await.unwrap();
+    assert!(
+        asked
+            .iter()
+            .any(|q| q.url.query().unwrap_or_default().contains("grafana")),
+        "exclude never reached Loki"
+    );
+}
+
+#[tokio::test]
+async fn the_instructions_are_also_a_prompt() {
+    let loki = MockServer::start().await;
+    let client = Client::connect(&start(&loki).await).await;
+    let list = message(
+        client
+            .post(json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/list"}))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        list["result"]["prompts"][0]["name"], "troubleshoot",
+        "{list}"
+    );
+    let got = message(
+        client
+            .post(json!({
+                "jsonrpc": "2.0", "id": 5, "method": "prompts/get",
+                "params": {"name": "troubleshoot"}
+            }))
+            .await,
+    )
+    .await;
+    let text = got["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("Start with error_summary"), "{got}");
 }

@@ -4,5 +4,6 @@
 pub mod http;
 pub mod loki;
 pub mod render;
+pub mod schema;
 pub mod time;
 pub mod tools;

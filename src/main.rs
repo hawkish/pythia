@@ -8,7 +8,7 @@ use pythia::loki::Loki;
 use pythia::render::Budget;
 use pythia::tools::Pythia;
 
-/// A read-only MCP server that lets Claude troubleshoot a cluster through Loki.
+/// A read-only MCP server that lets any MCP client troubleshoot a cluster through Loki.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
