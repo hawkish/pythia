@@ -1,6 +1,6 @@
 # pythia
 
-<img src="assets/pythia-logo.png" alt="Pythia: an oracle eye formed from log streams, with an amber pupil" width="480">
+<img src="assets/pythia-logo-greek.png" alt="Pythia: a Delphic tripod with an amber flame, framed by laurel branches" width="480">
 
 pythia gives Claude Code read-only access to the logs in any cluster where Alloy ships logs into
 Loki. It's an [MCP](https://modelcontextprotocol.io) server that puts Loki's query API behind nine

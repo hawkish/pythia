@@ -1,0 +1,10 @@
+Generated with the built-in image_gen tool, using pythia-logo.png as the edit target.
+
+Use case: logo-brand
+Asset type: revised transparent repository logo.
+Input image: Image 1 is the existing Pythia logo, the edit target.
+Primary request: Make the emblem distinctly more ancient Greek and Delphic while preserving the existing lowercase "pythia" wordmark exactly. Pythia is a Rust MCP server that reads Loki log streams to help diagnose cluster failures.
+Change only the left emblem: replace the flowing eye with a refined geometric Delphic oracle tripod, a shallow ceremonial bowl on three elegant legs, with a small amber oracle flame above it. Frame it with two restrained laurel sprigs so the Greek inspiration reads immediately. Keep this as one bold compact symbol with very few shapes, not a detailed drawing. The bowl and tripod should have the clean proportions of a classical Greek artifact, simplified to the same thick rounded geometric visual language as the original logo. A few rising vapor strokes may subtly recall the original log streams.
+Invariants: The wordmark "pythia" on the right must retain exactly the original font, letter shapes, weight, kerning, color, baseline, size, and proportions. Keep the original horizontal lockup and similar emblem footprint, alignment and spacing. Retain the deep teal and warm amber palette.
+Style: flat vector-like professional open-source logo, strong silhouette, generous negative space, readable at small sizes. No gradients, no textures, no 3D, no shadows, no mockup, no additional lettering, no border.
+Background: genuinely transparent, preserve alpha. Deliver one finished logo only.
