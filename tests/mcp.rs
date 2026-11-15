@@ -71,7 +71,7 @@ impl Client {
         assert!(init["result"]["instructions"]
             .as_str()
             .unwrap()
-            .contains("systemd-journal"));
+            .contains("service_name"));
         c.post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await;
         c

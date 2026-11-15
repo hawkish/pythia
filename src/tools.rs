@@ -12,31 +12,25 @@ use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
-use crate::loki::{Direction, Loki, QueryResult};
+use crate::loki::{Direction, Entry, Labels, Loki, QueryResult, Sample, Stream};
 use crate::render::{self, Budget};
 use crate::time::{parse_timestamp, Range, Since};
 
-/// What Claude reads before its first call. The label set is this cluster's
-/// (Alloy's relabel rules), so the first LogQL it writes already matches
-/// real streams instead of guessing at `job` or `container_name`.
-pub const INSTRUCTIONS: &str = r#"pythia reads the home k3s cluster's logs from Loki. Every tool is read-only.
+/// What Claude reads before its first call. It names no cluster's labels:
+/// Alloy configs differ, so Claude learns the real ones from error_summary's
+/// output and the label tools instead of guessing at them.
+pub const INSTRUCTIONS: &str = r#"pythia reads a cluster's logs from Loki. Every tool is read-only.
 
-Streams and their labels:
-- Pod logs: job="loki.source.kubernetes.pods", namespace, pod, container, node, app (app.kubernetes.io/name, can be missing), plus instance ("namespace/pod:container"), service_name and detected_level (Loki's guess at the line's level: info, warn, error, ...).
-- Each node's systemd journal: job="systemd-journal", unit, level (emerg|alert|crit|err|warning|notice|info|debug), node.
-
-Starter selectors:
-  {namespace="rabbitmq"}
-  {namespace="argocd", app="argocd-server"}
-  {job="systemd-journal", unit="k3s.service"}
-  {job="systemd-journal", unit=~"(argocd|rabbitmq|grafana)-admin-password.service"}
+pythia assumes nothing about how the cluster labels its logs. Every stream has service_name, and Loki rates each line's level in detected_level (info, warn, error, ...). The rest, like namespace, pod, container, node, job or unit, depends on how Alloy ships the logs. Use the labels error_summary prints, or ask labels and label_values, rather than guessing.
 
 How to troubleshoot:
-1. Start with error_summary to see where errors are concentrated.
-2. Narrow with query_logs, using a specific selector and a line filter (|= "text", |~ "regex", | json).
-3. Use context with a line's timestamp and its stream's labels to see what happened just before and after.
-4. Use patterns or volume to find what's noisy, and query_metric for rates over time.
+1. Start with error_summary. It ranks every stream by error lines and prints each stream's labels, which tell you which pod, container, node or unit is in trouble.
+2. Narrow error_summary with selector (a stream selector like {namespace="rabbitmq"}), or drop known noise with exclude (a list of stream selectors).
+3. Read a stream with query_logs, copying its labels from error_summary into the selector, plus a line filter (|= "text", |~ "regex", | json).
+4. Use context with a line's timestamp and its stream's labels to see what happened just before and after.
+5. Use patterns or volume to find what's noisy, and query_metric for rates over time.
 
 Time ranges default to the last hour. Pass since ("30m", "6h", "2d") or RFC 3339 start/end. Results are capped; when a result says "More may exist", repeat the call with the cursor it gives."#;
 
@@ -166,8 +160,10 @@ pub struct PatternsArgs {
 pub struct ErrorSummaryArgs {
     /// How far back to look: a number and a unit, like "1h" or "1d". Default "1h".
     pub since: Option<String>,
-    /// Only look at this namespace. Default: every namespace, plus the nodes' systemd journals.
-    pub namespace: Option<String>,
+    /// Only count streams matching this stream selector, like {namespace="rabbitmq"} or {service_name="systemd-journal"}. Default: every stream.
+    pub selector: Option<String>,
+    /// Leave out streams matching any of these stream selectors, like ["{service_name=\"grafana\"}"]. A stream is left out only when it matches every matcher of one selector.
+    pub exclude: Option<Vec<String>>,
 }
 
 /// The alternation the error filter matches on. A macro, not a const, so
@@ -206,19 +202,168 @@ const ERROR_FILTER: &str = concat!(
     loki_query_log!(),
     "`"
 );
-const JOURNAL_ERRORS: &str = r#"{job="systemd-journal", level=~"emerg|alert|crit|err"}"#;
+
+/// Lines Loki itself rated error or worse, that the error words missed. Loki
+/// 3 gives every line a `detected_level`, from a level label (a journal's
+/// priority, say) or the line's own text, whatever ships the logs. The `!~`
+/// keeps the two filters disjoint, so their counts add up without counting a
+/// line twice.
+const LEVEL_FILTER: &str = concat!(
+    r#"| detected_level=~"(?i)(error|err|critical|crit|fatal|alert|emerg|emergency)" !~ "(?i)"#,
+    error_words!(),
+    r#"""#
+);
+
+/// Every stream in Loki 3 has a `service_name`, derived from whatever labels
+/// it arrived with, so this is the one selector that matches them all
+/// without knowing how a cluster labels its logs.
+const EVERY_STREAM: &str = r#"{service_name=~".+"}"#;
+
+/// One `label op "value"` matcher of a stream selector.
+#[derive(Debug, PartialEq)]
+struct Matcher<'a> {
+    name: &'a str,
+    op: &'a str,
+    /// The value as written, quotes included, so it goes back into LogQL
+    /// unchanged.
+    value: &'a str,
+}
+
+/// Splits a stream selector like `{a="x", b=~"y.*"}` into its matchers.
+fn parse_selector(sel: &str) -> Result<Vec<Matcher<'_>>, String> {
+    let bad = |why: &str| format!("exclude {sel:?} isn't a stream selector: {why}");
+    let inner = sel
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| bad("it must be wrapped in { }"))?;
+    let mut rest = inner.trim_start();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if name_len == 0 || rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(bad("expected a label name"));
+        }
+        let (name, after) = rest.split_at(name_len);
+        let after = after.trim_start();
+        let op = ["=~", "!~", "!=", "="]
+            .into_iter()
+            .find(|op| after.starts_with(op))
+            .ok_or_else(|| bad("expected =, !=, =~ or !~ after a label name"))?;
+        let after = after[op.len()..].trim_start();
+        let value_len = quoted_len(after).ok_or_else(|| bad("expected a quoted value"))?;
+        let (value, after) = after.split_at(value_len);
+        out.push(Matcher { name, op, value });
+        rest = after.trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+        } else if !rest.is_empty() {
+            return Err(bad("expected a comma between matchers"));
+        }
+    }
+    if out.is_empty() {
+        return Err(bad("it has no matchers"));
+    }
+    Ok(out)
+}
+
+/// The length of the "double-quoted" or `backticked` string `s` starts with.
+fn quoted_len(s: &str) -> Option<usize> {
+    let mut chars = s.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote == '`' {
+        return s[1..].find('`').map(|i| i + 2);
+    }
+    if quote != '"' {
+        return None;
+    }
+    let mut escaped = false;
+    for (i, c) in chars {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Turns exclude selectors into label filters that drop their streams.
+///
+/// A stream matches a selector when it matches every matcher, so it's kept
+/// when it fails any of them: each matcher's opposite, joined with `or`.
+/// LogQL treats a missing label as "", the same as a selector does, so a
+/// stream without the label is never dropped for an `=` it can't match.
+fn exclude_filters(excludes: &[String]) -> Result<String, String> {
+    let mut out = String::new();
+    for sel in excludes {
+        let kept: Vec<String> = parse_selector(sel)?
+            .iter()
+            .map(|m| {
+                let opposite = match m.op {
+                    "=" => "!=",
+                    "!=" => "=",
+                    "=~" => "!~",
+                    _ => "=~",
+                };
+                format!("{}{opposite}{}", m.name, m.value)
+            })
+            .collect();
+        out.push_str(&format!(" | ({})", kept.join(" or ")));
+    }
+    Ok(out)
+}
+
+/// Adds per-stream counts from the two disjoint filters into one ranking.
+/// `detected_level` is dropped by the queries, so a stream's two counts
+/// share a label set.
+fn merge_counts(parts: Vec<Vec<Sample>>) -> Vec<Sample> {
+    let mut total: BTreeMap<Labels, f64> = BTreeMap::new();
+    for s in parts.into_iter().flatten() {
+        *total.entry(s.labels).or_default() += s.points.first().map_or(0.0, |p| p.1);
+    }
+    total
+        .into_iter()
+        .filter(|(_, n)| *n > 0.0)
+        .map(|(labels, n)| Sample {
+            labels,
+            points: vec![(0.0, n)],
+        })
+        .collect()
+}
+
+/// The newest `n` lines across both filters' results.
+fn newest_lines(parts: Vec<Vec<Stream>>, n: usize) -> Vec<Stream> {
+    let mut streams: BTreeMap<Labels, Vec<Entry>> = BTreeMap::new();
+    for s in parts.into_iter().flatten() {
+        streams.entry(s.labels).or_default().extend(s.entries);
+    }
+    let mut all: Vec<_> = streams
+        .iter()
+        .flat_map(|(labels, es)| es.iter().map(move |e| (e.ts, labels)))
+        .collect();
+    all.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    let Some(&(cutoff, _)) = all.get(n.saturating_sub(1)).or(all.last()) else {
+        return vec![];
+    };
+    streams
+        .into_iter()
+        .map(|(labels, mut entries)| {
+            entries.retain(|e| e.ts >= cutoff);
+            Stream { labels, entries }
+        })
+        .filter(|s| !s.entries.is_empty())
+        .collect()
+}
 
 #[derive(Clone)]
 pub struct Pythia {
     loki: Loki,
     budget: Budget,
     tool_router: ToolRouter<Self>,
-}
-
-fn quote(s: &str) -> String {
-    // A JSON string literal is a valid LogQL double-quoted string, escapes
-    // included, so a namespace can't break out of its matcher.
-    serde_json::to_string(s).expect("a str always serializes")
 }
 
 #[tool_router]
@@ -423,7 +568,7 @@ impl Pythia {
     }
 
     #[tool(
-        description = "The place to start troubleshooting: counts error-like lines per namespace and app, plus error-level systemd journal entries per node and unit, and shows the newest few error lines.",
+        description = "The place to start troubleshooting: ranks every stream by its error lines, with each stream's full labels, and shows the newest few error lines. Narrow it with selector, and drop known noise with exclude.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn error_summary(
@@ -439,59 +584,70 @@ impl Pythia {
                 .map_err(|e| e.to_string())?,
             end: now,
         };
-        let pods = match &args.namespace {
-            Some(ns) => format!("{{namespace={}}}", quote(ns)),
-            None => r#"{namespace=~".+"}"#.to_string(),
-        };
-        let w = since.logql();
-        let pod_counts =
-            format!("sum by (namespace, app) (count_over_time({pods} {ERROR_FILTER} [{w}]))");
-        let journal_counts =
-            format!("sum by (node, unit, level) (count_over_time({JOURNAL_ERRORS} [{w}]))");
-        let newest = format!("{pods} {ERROR_FILTER}");
-
-        let (pod_counts, journal_counts, newest) = tokio::join!(
-            self.loki.query(&pod_counts, now),
-            async {
-                match args.namespace {
-                    Some(_) => Ok(QueryResult::Samples(vec![])),
-                    None => self.loki.query(&journal_counts, now).await,
-                }
-            },
-            self.loki
-                .query_range(&newest, range, 10, Direction::Backward, None),
+        let selector = args.selector.as_deref().unwrap_or(EVERY_STREAM);
+        let streams = format!(
+            "{selector}{}",
+            exclude_filters(args.exclude.as_deref().unwrap_or_default())?
         );
+        let w = since.logql();
+        let count = |filter: &str| {
+            format!("sum without (detected_level) (count_over_time({streams} {filter} [{w}]))")
+        };
+        let (count_words, count_level) = (count(ERROR_FILTER), count(LEVEL_FILTER));
+        let (lines_words, lines_level) = (
+            format!("{streams} {ERROR_FILTER}"),
+            format!("{streams} {LEVEL_FILTER}"),
+        );
+        let newest = |q| {
+            self.loki
+                .query_range(q, range, NEWEST, Direction::Backward, None)
+        };
+        let (by_words, by_level, newest_words, newest_level) = tokio::join!(
+            self.loki.query(&count_words, now),
+            self.loki.query(&count_level, now),
+            newest(&lines_words),
+            newest(&lines_level),
+        );
+        let samples = |r: Result<QueryResult, crate::loki::LokiError>| match r {
+            Ok(QueryResult::Samples(s)) => Ok(s),
+            Ok(QueryResult::Streams(_)) => Err("Loki returned log lines for a metric query".into()),
+            Err(e) => Err(e.to_string()),
+        };
+        let lines = |r: Result<QueryResult, crate::loki::LokiError>| match r {
+            Ok(QueryResult::Streams(s)) => Ok(s),
+            Ok(QueryResult::Samples(_)) => Err("Loki returned samples for a log query".into()),
+            Err(e) => Err(e.to_string()),
+        };
 
-        let budget = Budget {
-            max_lines: 25,
-            ..self.budget
-        };
-        let section = |title: &str, r: Result<QueryResult, crate::loki::LokiError>| match r {
-            Ok(QueryResult::Samples(s)) => {
-                format!("## {title}\n{}", render::samples(&s, budget, "lines"))
+        let mut out = format!(
+            "Error lines over the last {w} in {streams}: lines matching {ERROR_FILTER}, plus lines Loki's detected_level rates error or worse.\n\n## Streams, by error lines\n"
+        );
+        match (samples(by_words), samples(by_level)) {
+            (Ok(a), Ok(b)) => {
+                let budget = Budget {
+                    max_lines: 25,
+                    ..self.budget
+                };
+                out.push_str(&render::samples(&merge_counts(vec![a, b]), budget, "lines"));
             }
-            Ok(QueryResult::Streams(s)) => {
-                format!(
-                    "## {title}\n{}",
-                    render::streams(&s, Direction::Backward, 10, self.budget)
-                )
-            }
-            Err(e) => format!("## {title}\nunavailable: {e}\n"),
-        };
-        let mut out = format!("Error-like lines over the last {w} (filter {ERROR_FILTER}).\n\n");
-        out.push_str(&section("Pods, by namespace and app", pod_counts));
-        if args.namespace.is_none() {
-            out.push('\n');
-            out.push_str(&section(
-                "Node journals at err or worse, by node and unit",
-                journal_counts,
-            ));
+            (Err(e), _) | (_, Err(e)) => out.push_str(&format!("unavailable: {e}\n")),
         }
-        out.push('\n');
-        out.push_str(&section("Newest error lines", newest));
+        out.push_str("\n## Newest error lines\n");
+        match (lines(newest_words), lines(newest_level)) {
+            (Ok(a), Ok(b)) => out.push_str(&render::streams(
+                &newest_lines(vec![a, b], NEWEST),
+                Direction::Backward,
+                usize::MAX,
+                self.budget,
+            )),
+            (Err(e), _) | (_, Err(e)) => out.push_str(&format!("unavailable: {e}\n")),
+        }
         Ok(out)
     }
 }
+
+/// How many of the newest error lines error_summary shows.
+const NEWEST: usize = 10;
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Pythia {
@@ -544,6 +700,123 @@ mod tests {
         ] {
             assert!(!kept(logged), "{logged}");
         }
+    }
+
+    fn ts(n: i64) -> Timestamp {
+        Timestamp::from_second(n).unwrap()
+    }
+
+    fn set(pairs: &[(&str, &str)]) -> Labels {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_selector_splits_into_matchers_with_values_kept_verbatim() {
+        let got =
+            parse_selector(r#"{ service_name="grafana", pod =~ `loki-.*`,msg!="a \"b\", c" }"#)
+                .unwrap();
+        assert_eq!(
+            got,
+            [
+                Matcher {
+                    name: "service_name",
+                    op: "=",
+                    value: r#""grafana""#
+                },
+                Matcher {
+                    name: "pod",
+                    op: "=~",
+                    value: "`loki-.*`"
+                },
+                Matcher {
+                    name: "msg",
+                    op: "!=",
+                    value: r#""a \"b\", c""#
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_exclude_says_what_is_wrong() {
+        for (sel, why) in [
+            (r#"service_name="grafana""#, "wrapped in { }"),
+            ("{}", "no matchers"),
+            (r#"{service_name}"#, "expected =, !=, =~ or !~"),
+            (r#"{service_name=grafana}"#, "quoted value"),
+            (r#"{a="x" b="y"}"#, "comma"),
+            (r#"{a="x}"#, "quoted value"),
+        ] {
+            let err = parse_selector(sel).unwrap_err();
+            assert!(err.contains(why), "{sel}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_exclude_keeps_streams_that_fail_any_of_its_matchers() {
+        let got = exclude_filters(&[
+            r#"{service_name="systemd-journal", node=~"nixos2"}"#.to_string(),
+            r#"{namespace!="monitoring"}"#.to_string(),
+            r#"{pod!~`x.*`}"#.to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            r#" | (service_name!="systemd-journal" or node!~"nixos2") | (namespace="monitoring") | (pod=~`x.*`)"#
+        );
+        assert_eq!(exclude_filters(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn counts_from_both_filters_add_up_per_stream() {
+        let sample = |labels: &[(&str, &str)], n: f64| Sample {
+            labels: set(labels),
+            points: vec![(1.0, n)],
+        };
+        let merged = merge_counts(vec![
+            vec![sample(&[("pod", "a")], 3.0), sample(&[("pod", "b")], 1.0)],
+            vec![sample(&[("pod", "a")], 2.0), sample(&[("pod", "c")], 0.0)],
+        ]);
+        let got: Vec<(String, f64)> = merged
+            .iter()
+            .map(|s| (s.labels["pod"].clone(), s.points[0].1))
+            .collect();
+        assert_eq!(got, [("a".to_string(), 5.0), ("b".to_string(), 1.0)]);
+    }
+
+    #[test]
+    fn newest_lines_keeps_the_newest_across_both_filters() {
+        let stream = |pod: &str, secs: &[i64]| Stream {
+            labels: set(&[("pod", pod)]),
+            entries: secs
+                .iter()
+                .map(|&n| Entry {
+                    ts: ts(n),
+                    line: format!("{pod}@{n}"),
+                })
+                .collect(),
+        };
+        let got = newest_lines(
+            vec![
+                vec![stream("a", &[9, 5]), stream("b", &[1])],
+                vec![stream("a", &[7]), stream("c", &[8])],
+            ],
+            3,
+        );
+        let lines: Vec<String> = got
+            .iter()
+            .flat_map(|s| s.entries.iter().map(|e| e.line.clone()))
+            .collect();
+        assert_eq!(lines, ["a@9", "a@7", "c@8"]);
+        assert!(newest_lines(vec![vec![], vec![]], 3).is_empty());
+    }
+
+    #[test]
+    fn the_level_filter_never_counts_a_line_the_word_filter_already_did() {
+        assert!(LEVEL_FILTER.ends_with(concat!(r#"!~ "(?i)"#, error_words!(), r#"""#)));
     }
 
     #[test]
