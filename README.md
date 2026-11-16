@@ -135,6 +135,25 @@ like `job` or `container_name` that might not exist.
 and `pattern_ingester.enabled`. Until they're on, those two tools say which setting to turn on.
 The other tools work either way.
 
+## Compare with mcp-grafana
+
+[mcp-grafana](https://github.com/grafana/mcp-grafana) also reaches Loki, through Grafana's data
+source proxy. This table compares the two, based on the same questions asked of both servers on a
+small k3s cluster, against the same Loki.
+
+| | **pythia** | mcp-grafana |
+| --- | --- | --- |
+| Scope | Loki only, in 9 tools | Loki, Prometheus, dashboards, alert rules, Tempo, OnCall, and incidents, in 63 tools |
+| Find what's erroring | 1 call to `error_summary`: 6 error lines across 2 streams, with the lines | No tool for it. A count by `detected_level` found nothing, and a regex count found 74 lines, 68 of them logs of the search queries themselves |
+| Logs of its own queries | Filtered out of `error_summary` | Counted as errors, unless the model writes the filter itself |
+| Lines from several streams | Interleaved in time order, labels printed once per stream | Grouped by stream, so you sort by timestamp to see the order |
+| Capped results | End with a cursor to continue | Flagged as truncated, with no cursor |
+| Empty `detected_level` values | Explains that the field isn't indexed and gives the query to use instead | Returns `[]` |
+| Write access | None | Read-only with `--disable-write` |
+
+Use both: **pythia** to find what's broken in the logs, and mcp-grafana for metrics, dashboards,
+and alerts.
+
 ## Run it
 
 `pythia serve` is what you deploy in the cluster. It serves Streamable HTTP at `/mcp` on port 8080, behind
