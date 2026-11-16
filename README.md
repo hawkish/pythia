@@ -2,31 +2,31 @@
 
 <img src="assets/pythia-logo-greek.png" alt="Pythia: a Delphic tripod with an amber flame, framed by laurel branches" width="480">
 
-pythia gives your AI agent read-only access to the logs in any cluster where Alloy ships logs into
+**pythia** gives your AI agent read-only access to the logs in any cluster where Alloy ships logs into
 Loki. It's an [MCP](https://modelcontextprotocol.io) server that puts Loki's query API behind nine
 tools, so the agent can answer "why is rabbitmq-1 restarting?" without you pasting logs from
 Grafana. It works with any MCP client and any model that can call tools: Claude Code, opencode,
 Codex, VS Code, and others.
 
-pythia doesn't need to know how your cluster labels its logs. It reads streams as they appear in
+**pythia** doesn't need to know how your cluster labels its logs. It reads streams as they appear in
 Loki and ranks them by errors. Each stream's own labels then tell the model which pod, container,
 node, or systemd unit is in trouble. It's a single Rust binary built on the official
 [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) SDK. For the original design, see
 [plan.md](plan.md).
 
-pythia needs Loki 3.0 or later, with service-name and log-level detection on. Both are on by
+**pythia** needs Loki 3.0 or later, with service-name and log-level detection on. Both are on by
 default. Loki adds a `service_name` label to every stream and a `detected_level` to every line, and
-pythia relies on both to find errors without assuming any labels of its own.
+**pythia** relies on both to find errors without assuming any labels of its own.
 
 ## Connect a client
 
-Deploy pythia in your cluster with `pythia serve` (see [Run it](#run-it)), and expose its port.
+Deploy **pythia** in your cluster with `pythia serve` (see [Run it](#run-it)), and expose its port.
 Every client then needs the same two things: the URL of the Streamable HTTP endpoint, like
 `http://192.168.1.10:30310/mcp`, and an `Authorization: Bearer <token>` header. Replace the address
 with your own in the examples that follow, and keep the token in the `PYTHIA_TOKEN` environment
 variable rather than in a config file.
 
-**Claude Code.** Add pythia once for your user:
+**Claude Code.** Add **pythia** once for your user:
 
 ```bash
 claude mcp add --transport http --scope user pythia http://192.168.1.10:30310/mcp \
@@ -88,7 +88,7 @@ npx -y mcp-remote http://192.168.1.10:30310/mcp --allow-http \
 Or run `pythia stdio` on your machine against a port-forwarded Loki (see [Run it](#run-it)).
 
 Then ask about the cluster. The model starts with `error_summary` and narrows from there. Not
-every client shows the model the same things, so pythia gives that advice three ways: in its MCP
+every client shows the model the same things, so **pythia** gives that advice three ways: in its MCP
 instructions, in the tool descriptions, and as a `troubleshoot` prompt.
 
 ## Tools
@@ -106,7 +106,7 @@ Every tool is read-only. Time ranges default to the last hour. To change one, pa
 | `volume` | Find the noisiest streams or label values |
 | `labels`, `label_values`, `series` | Find what exists to filter on |
 
-pythia compacts each result for a context window instead of passing Loki's JSON through. It prints
+**pythia** compacts each result for a context window instead of passing Loki's JSON through. It prints
 labels that every stream shares once, gives each stream a handle like `s1`, and sorts lines by
 time. A result stops at 500 lines or 64 KiB and ends with a cursor to continue. It never cuts
 silently, because a truncated result would read as "that's everything."
@@ -116,7 +116,7 @@ Loki's LogQL parse error and can fix the query itself.
 
 Tool schemas use only the JSON Schema that every model API accepts: plain `type`, `properties`,
 `items`, `enum`, and `required`, with no `$ref`, `oneOf`, nullable type lists, or custom formats.
-pythia also forgives the mistakes weaker models make most: a number sent as a string (`"50"`), one
+**pythia** also forgives the mistakes weaker models make most: a number sent as a string (`"50"`), one
 selector where a list is expected, or `"Forward"` for `forward`.
 
 `error_summary` counts a line as an error when it contains a word like "error", "panic", or "fail",
