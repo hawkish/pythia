@@ -22,6 +22,7 @@ TEMPLATE := .github/release-notes/template.md
 .PHONY: help
 help:
 	@echo "make build    cargo build --release, into target/release/pythia"
+	@echo "make test     cargo test: the unit tests and both integration suites"
 	@echo "make image    nix build .#image, into ./result (Linux only)"
 	@echo "make notes    scaffold $(NOTES) from the commits since the last tag"
 
@@ -31,6 +32,13 @@ help:
 build:
 	@command -v cargo >/dev/null || { echo "build: cargo not found — run 'direnv allow', or 'nix develop' first" >&2; exit 1; }
 	cargo build --release
+
+# The tests alone, against a wiremock Loki, so no cluster is needed. CI runs
+# them through `nix flake check` along with clippy and rustfmt instead.
+.PHONY: test
+test:
+	@command -v cargo >/dev/null || { echo "test: cargo not found — run 'direnv allow', or 'nix develop' first" >&2; exit 1; }
+	cargo test
 
 # The flake only defines the image on Linux: on macOS this fails with a missing
 # attribute rather than silently needing a remote builder.
