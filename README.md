@@ -415,3 +415,7 @@ keeps what's running answerable from git, which a moving `latest` tag would hide
 
 The GHCR package is private, like the repo. The cluster pulls it with a `read:packages` token in
 the `ghcr-pull` Secret, which the `nix` repo reconciles from sops.
+
+## License
+
+**pythia** is released under the [MIT License](LICENSE).
