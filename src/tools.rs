@@ -453,6 +453,26 @@ fn merge_counts(parts: Vec<Vec<Sample>>) -> Vec<Sample> {
         .collect()
 }
 
+/// What an empty `label_values` result means. detected_level is the field the
+/// server instructions name, so it's the one a model asks for. Loki keeps it,
+/// and the fields that parsers extract, on each line rather than in the index,
+/// so the label values endpoint never lists them.
+fn empty_values_hint(name: &str) -> String {
+    if name == DETECTED_LEVEL {
+        format!(
+            "{DETECTED_LEVEL} is a per-line field that Loki doesn't index, so this tool can't \
+             list its values. Filter on it in query_logs instead, like \
+             {{service_name=\"grafana\"}} | {DETECTED_LEVEL}=\"error\"."
+        )
+    } else {
+        format!(
+            "If the labels tool doesn't list {name}, it may be a per-line field that Loki \
+             doesn't index, like {DETECTED_LEVEL}. Filter on it in query_logs instead, like \
+             {{service_name=\"grafana\"}} | {name}=\"value\"."
+        )
+    }
+}
+
 /// The newest `n` lines across both filters' results, under the same labels
 /// the ranking prints. Loki adds `detected_level` to every line it returns,
 /// but it's structured metadata, not a stream label: a model that copies it
@@ -534,16 +554,8 @@ impl Pythia {
             .map_err(|e| e.to_string())?;
         let mut out = render::list(&values, &format!("values of {}", args.name));
         if values.is_empty() {
-            // detected_level is the one the server instructions name, so it's
-            // the one a model asks for. Loki keeps it, and fields that parsers
-            // extract, per line rather than in the index, so this endpoint
-            // never lists them.
-            out.push_str(&format!(
-                " If the labels tool doesn't list {name}, it's a per-line field that Loki doesn't \
-                 index, like detected_level. Filter on it in query_logs instead, like \
-                 {{service_name=\"grafana\"}} | {name}=\"error\".",
-                name = args.name
-            ));
+            out.push(' ');
+            out.push_str(&empty_values_hint(&args.name));
         }
         Ok(out)
     }
@@ -833,6 +845,22 @@ mod tests {
         let words = Regex::new(concat!("(?i)", error_words!())).unwrap();
         let noise = Regex::new(known_noise!()).unwrap();
         words.is_match(line) && !line.contains(error_words!()) && !noise.is_match(line)
+    }
+
+    #[test]
+    fn the_empty_values_hint_names_detected_level_only_once() {
+        let hint = empty_values_hint("detected_level");
+        assert!(hint.starts_with("detected_level is a per-line field"));
+        assert!(!hint.contains("like detected_level"));
+        assert!(hint.contains(r#"| detected_level="error""#));
+    }
+
+    #[test]
+    fn the_empty_values_hint_uses_detected_level_as_the_example_for_other_names() {
+        let hint = empty_values_hint("trace_id");
+        assert!(hint.contains("doesn't list trace_id"));
+        assert!(hint.contains("like detected_level"));
+        assert!(hint.contains(r#"| trace_id="value""#));
     }
 
     #[test]
