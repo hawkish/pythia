@@ -41,7 +41,7 @@ wiremock = "0.6"
 
 [profile.release]
 strip = true
-# Thin rather than full LTO: it optimizes across crates in parallel, so a
-# clean Nix build links much faster. pythia waits on Loki, not the CPU, so the
-# few percent of speed full LTO can add doesn't show.
-lto = "thin"
+# Full rather than thin LTO: thin linked pythia 3x faster locally (13 s vs
+# 41 s) but saved nothing in CI (5m57s vs 5m58s with dependencies cached),
+# and it made the binary 24% bigger (9.29 MB vs 7.47 MB). See v0.4.3's notes.
+lto = true
