@@ -140,9 +140,8 @@ The other tools work either way.
 `pythia serve` is what you deploy in the cluster. It serves Streamable HTTP at `/mcp` on port 8080, behind
 a bearer token, because logs often contain secrets and the port is usually reachable from a whole network. It
 won't start without `PYTHIA_TOKEN`, so a missing Secret can't expose the logs. Expose port 8080
-however suits your cluster. The home cluster uses NodePort 30310. `/healthz` needs no
-token, so rotating the token can't send the kubelet into a restart loop. To deploy it, see
-[Install with Argo CD](#install-with-argo-cd).
+however suits your cluster. `/healthz` needs no token, so rotating the token can't send the
+kubelet into a restart loop. To deploy it, see [Install with Argo CD](#install-with-argo-cd).
 
 `pythia stdio` is for development. Your MCP client starts the binary, and the binary reaches Loki
 through a port-forward, so you can try a change without deploying it:
@@ -175,61 +174,210 @@ Configure either mode with these environment variables:
 
 ## Install with Argo CD
 
-The manifests that install **pythia** live in the
-[cluster-platform](https://github.com/hawkish/cluster-platform) repo, the Argo CD app of apps for
-the home cluster. That repo decides what runs in the cluster, and this one only produces images.
+Argo CD runs **pythia** from three manifests in a Git repo that it watches: a Deployment, a
+Service, and a Kustomization that pins the image tag. An Argo CD `Application` points at them.
+This section walks you through writing all four.
 
-| File in cluster-platform | What it does |
-| --- | --- |
-| `apps/pythia.yaml` | Defines the Argo CD `Application`, which syncs `pythia/` from `main` into `monitoring` with automated sync, prune, and self-heal |
-| `pythia/deployment.yaml` | Runs `pythia serve --listen 0.0.0.0:8080` as a non-root user with a read-only root filesystem, sets `LOKI_URL`, and reads `PYTHIA_TOKEN` from the `pythia-token` Secret |
-| `pythia/service.yaml` | Exposes port 8080 on NodePort 30310, so clients on the LAN connect to `http://192.168.1.10:30310/mcp` |
-| `pythia/kustomization.yaml` | Pins the image tag in `newTag`, which you change to roll out a release |
+The examples assume that Loki runs as the `loki` Service in the `monitoring` namespace, and that
+clients reach **pythia** on NodePort 30310. Change those values to fit your cluster.
 
-The root `Application` that points Argo CD at cluster-platform's `apps/` directory lives in the
-`nix` repo (`modules/nixos/opt/k3s.nix`), along with Argo CD itself.
+### Before you begin
 
-### Install in a new cluster
+You need:
 
-In the home cluster, skip step 1. The `nix` repo's `pythia-secrets.service` creates both Secrets
-from sops, and overwrites any you create.
+- A cluster with Argo CD installed, and a Git repo that Argo CD can read.
+- Loki 3.0 or later in the same cluster, as described at the start of this README.
+- `kubectl` access to that cluster, to create Secrets.
+- Read access to this repo. The `ghcr.io/hawkish/pythia` image is private and inherits the repo's
+  access, so a GitHub token with `read:packages` from your account can pull it.
 
-1. Create the two Secrets the Deployment needs, in the `monitoring` namespace, next to Loki. Argo CD
-   doesn't manage them, so no token ends up in git:
+### Create the Secrets
 
-   ```bash
-   kubectl -n monitoring create secret generic pythia-token \
-     --from-literal=token="$(openssl rand -hex 32)"
-   kubectl -n monitoring create secret docker-registry ghcr-pull \
-     --docker-server=ghcr.io --docker-username=<github-user> \
-     --docker-password=<token-with-read:packages>
-   ```
+Create the Secrets before Argo CD syncs the Deployment, so they never end up in Git.
+`pythia-token` holds the bearer token that clients send. `ghcr-pull` lets the kubelet pull the
+private image.
 
-2. Copy `apps/pythia.yaml` and the `pythia/` directory into your own app-of-apps repo. In
-   `apps/pythia.yaml`, set `repoURL` to that repo. In `pythia/deployment.yaml`, set `LOKI_URL` to
-   your Loki's address. In `pythia/service.yaml`, change the NodePort, or replace the Service with
-   whatever exposes ports in your cluster.
+```bash
+kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n monitoring create secret generic pythia-token \
+  --from-literal=token="$(openssl rand -hex 32)"
+kubectl -n monitoring create secret docker-registry ghcr-pull \
+  --docker-server=ghcr.io --docker-username=<github-user> \
+  --docker-password=<token-with-read:packages>
+```
 
-3. Commit and push. Argo CD picks up the new `Application` on its next poll, within three minutes,
-   and syncs it.
+Keep a copy of the token for your MCP clients. To read it back, run
+`kubectl -n monitoring get secret pythia-token -o jsonpath='{.data.token}' | base64 -d`.
 
-4. Check that the pod is ready and that the endpoint answers:
+### Add the manifests
 
-   ```bash
-   kubectl -n monitoring get pods -l app.kubernetes.io/name=pythia
-   curl http://<node-ip>:<node-port>/healthz
-   ```
+In the repo that Argo CD watches, create a `pythia/` directory with three files.
 
-   A pod stuck in `CreateContainerConfigError` is missing the `pythia-token` Secret. One stuck in
-   `ImagePullBackOff` is missing `ghcr-pull`, or its token can't read packages.
+`pythia/kustomization.yaml` pins the release that runs. Set `newTag` to a tag from this repo's
+GitHub releases:
 
-Then [connect a client](#connect-a-client).
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+images:
+  - name: ghcr.io/hawkish/pythia
+    newTag: v0.4.1
+```
+
+`pythia/deployment.yaml` runs one replica. The image's entrypoint is `pythia serve`, which listens
+on `0.0.0.0:8080`, so it needs no arguments. **pythia** only calls Loki over HTTP, so it runs as
+`nobody` with no Kubernetes API access and a read-only root filesystem:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pythia
+  labels:
+    app.kubernetes.io/name: pythia
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pythia
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pythia
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pythia
+          image: ghcr.io/hawkish/pythia
+          env:
+            - name: LOKI_URL
+              value: http://loki.monitoring.svc.cluster.local:3100
+            - name: PYTHIA_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pythia-token
+                  key: token
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+```
+
+For the other settings that `env` accepts, like `LOKI_ORG_ID` for a multi-tenant Loki, see the
+table in [Run it](#run-it).
+
+`pythia/service.yaml` exposes the server outside the cluster. A NodePort is open to the whole
+network, so the bearer token is what keeps the logs private. If your cluster has an ingress
+controller or a load balancer, use that instead:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: pythia
+  labels:
+    app.kubernetes.io/name: pythia
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: pythia
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30310
+```
+
+### Add the Argo CD application
+
+Create an `Application` that syncs `pythia/` into `monitoring`. Keep it outside `pythia/`, so
+Argo CD doesn't sync the `Application` into the namespace along with the app. Set `repoURL` to
+your repo:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: pythia
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/<you>/<your-repo>.git
+    targetRevision: main
+    path: pythia
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+```
+
+Commit and push. If an app of apps manages your `Application` resources, put the file where it
+looks, and Argo CD picks it up on its next poll, within three minutes by default. Otherwise, apply
+it once yourself:
+
+```bash
+kubectl apply -f pythia-application.yaml
+```
+
+### Check the installation
+
+Check that the pod is ready and that the endpoint answers:
+
+```bash
+kubectl -n monitoring get pods -l app.kubernetes.io/name=pythia
+curl http://<node-ip>:30310/healthz
+```
+
+A pod stuck in `CreateContainerConfigError` is missing the `pythia-token` Secret. One stuck in
+`ImagePullBackOff` is missing `ghcr-pull`, or its token can't read packages.
+
+Then [connect a client](#connect-a-client) at `http://<node-ip>:30310/mcp`, with the token from
+`pythia-token`.
 
 ### Upgrade
 
-Set `newTag` in `pythia/kustomization.yaml` to a released tag, like `v0.4.1`. Then commit and
-push. Argo CD rolls out the new image, and nothing else changes in the cluster.
-[Release](#release) describes how CI publishes a tag.
+Set `newTag` in `pythia/kustomization.yaml` to a newer release, then commit and push. Argo CD rolls
+out the new image, and nothing else changes in the cluster.
+
+To rotate the token, delete and re-create the `pythia-token` Secret, then restart the Deployment
+with `kubectl -n monitoring rollout restart deployment/pythia`. Update the token in each client.
 
 ## Develop
 
