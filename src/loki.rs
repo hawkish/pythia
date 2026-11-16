@@ -176,7 +176,7 @@ impl Loki {
 
     pub async fn labels(&self, range: Range) -> Result<Vec<String>, LokiError> {
         let params = range_params(range);
-        self.call("loki/api/v1/labels", &params, None).await
+        self.call_list("loki/api/v1/labels", &params).await
     }
 
     pub async fn label_values(
@@ -192,13 +192,25 @@ impl Loki {
         // Label names are [a-zA-Z_][a-zA-Z0-9_]*, so no escaping is needed;
         // anything else is the caller's mistake and Loki says so.
         let path = format!("loki/api/v1/label/{name}/values");
-        self.call(&path, &params, None).await
+        self.call_list(&path, &params).await
     }
 
     pub async fn series(&self, selector: &str, range: Range) -> Result<Vec<Labels>, LokiError> {
         let mut params = range_params(range);
         params.push(("match[]", selector.to_string()));
-        self.call("loki/api/v1/series", &params, None).await
+        self.call_list("loki/api/v1/series", &params).await
+    }
+
+    /// Loki leaves `data` out of a list endpoint's answer when the list is
+    /// empty (`{"status":"success"}`), as it does for a label no stream
+    /// carries. That's an empty list, not a malformed response.
+    async fn call_list<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<Vec<T>, LokiError> {
+        let data: Option<Vec<T>> = self.call(path, params, None).await?;
+        Ok(data.unwrap_or_default())
     }
 
     pub async fn query_range(

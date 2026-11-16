@@ -532,7 +532,20 @@ impl Pythia {
             .label_values(&args.name, args.selector.as_deref(), args.time.range()?)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(render::list(&values, &format!("values of {}", args.name)))
+        let mut out = render::list(&values, &format!("values of {}", args.name));
+        if values.is_empty() {
+            // detected_level is the one the server instructions name, so it's
+            // the one a model asks for. Loki keeps it, and fields that parsers
+            // extract, per line rather than in the index, so this endpoint
+            // never lists them.
+            out.push_str(&format!(
+                " If the labels tool doesn't list {name}, it's a per-line field that Loki doesn't \
+                 index, like detected_level. Filter on it in query_logs instead, like \
+                 {{service_name=\"grafana\"}} | {name}=\"error\".",
+                name = args.name
+            ));
+        }
+        Ok(out)
     }
 
     #[tool(

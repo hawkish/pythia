@@ -113,6 +113,35 @@ async fn the_tenant_header_is_sent_only_when_configured() {
 }
 
 #[tokio::test]
+async fn an_empty_list_without_data_decodes_as_empty() {
+    // What Loki sends for a label no stream carries, like detected_level,
+    // which lives in structured metadata rather than the index.
+    let loki = MockServer::start().await;
+    for p in [
+        "/loki/api/v1/labels",
+        "/loki/api/v1/label/detected_level/values",
+        "/loki/api/v1/series",
+    ] {
+        Mock::given(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "success"})))
+            .mount(&loki)
+            .await;
+    }
+    let client = Loki::new(&loki.uri(), None).unwrap();
+    assert!(client.labels(range()).await.unwrap().is_empty());
+    assert!(client
+        .label_values("detected_level", None, range())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(client
+        .series("{app=\"x\"}", range())
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn a_base_path_is_kept_when_joining_endpoints() {
     let loki = MockServer::start().await;
     Mock::given(path("/loki/loki/api/v1/labels"))
