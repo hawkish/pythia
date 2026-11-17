@@ -25,6 +25,10 @@ rmcp = { version = "=3.9.0", features = [
   "transport-io",
   "transport-streamable-http-server",
 ] }
+# Not used directly: this pins the macros crate that rmcp's "macros" feature
+# pulls in. rmcp asks for rmcp-macros "3.9.0", which Cargo reads as ^3.9.0,
+# so the =3.9.0 above alone let the lock file move to 3.10.0.
+rmcp-macros = "=3.9.0"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
