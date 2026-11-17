@@ -38,7 +38,7 @@ fn truncate(line: &str) -> (&str, bool) {
 
 /// Labels whose value is identical in every stream, so they can be printed
 /// once instead of once per stream.
-fn common_labels<'a>(sets: impl Iterator<Item = &'a Labels> + Clone) -> Labels {
+pub fn common_labels<'a>(sets: impl Iterator<Item = &'a Labels> + Clone) -> Labels {
     let mut iter = sets.clone();
     let Some(first) = iter.next() else {
         return Labels::new();
@@ -148,7 +148,7 @@ pub fn streams(
 }
 
 /// The labels each sample doesn't share with all the others.
-fn own_labels(s: &Sample, common: &Labels) -> Labels {
+pub fn own_labels(s: &Sample, common: &Labels) -> Labels {
     s.labels
         .iter()
         .filter(|(k, _)| !common.contains_key(*k))
@@ -451,7 +451,7 @@ pub fn series_summary(samples: &[Sample], budget: Budget, unit: &str, points: bo
 }
 
 /// A point's time, from the Unix seconds Loki and Prometheus both return.
-fn instant(t: f64) -> String {
+pub fn instant(t: f64) -> String {
     Timestamp::from_millisecond((t * 1000.0).round() as i64)
         .map_or_else(|_| t.to_string(), |ts| ts.to_string())
 }
@@ -495,7 +495,7 @@ pub fn list(items: &[String], what: &str) -> String {
 /// Counts read better without a trailing `.0`; rates keep a few decimals.
 /// Values too small for three decimals, like a latency in seconds or an error
 /// ratio, switch to scientific notation instead of printing as 0.000.
-fn number(v: f64) -> String {
+pub fn number(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{v:.0}")
     } else if v.is_finite() && v.abs() < 0.001 {

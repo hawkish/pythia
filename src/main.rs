@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use pythia::loki::Loki;
+use pythia::prom::Prom;
 use pythia::render::Budget;
 use pythia::tools::Pythia;
 
@@ -14,6 +15,8 @@ use pythia::tools::Pythia;
 struct Cli {
     #[command(flatten)]
     loki: LokiArgs,
+    #[command(flatten)]
+    prom: PromArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -38,6 +41,17 @@ struct LokiArgs {
     /// enough to read an incident, small enough to leave room to reason.
     #[arg(long, env = "PYTHIA_MAX_BYTES", default_value_t = 65_536)]
     max_bytes: usize,
+}
+
+#[derive(Args)]
+struct PromArgs {
+    /// Prometheus's base URL, like http://prometheus-server.monitoring.svc.
+    /// Optional: without it, pythia has no metric tools and reads logs only.
+    #[arg(long, env = "PROMETHEUS_URL")]
+    prometheus_url: Option<String>,
+    /// Tenant for a multi-tenant Mimir or Cortex, sent as X-Scope-OrgID.
+    #[arg(long, env = "PROMETHEUS_ORG_ID")]
+    prometheus_org_id: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -73,11 +87,21 @@ async fn main() -> anyhow::Result<()> {
         max_lines: cli.loki.max_lines,
         max_bytes: cli.loki.max_bytes,
     };
-    let pythia = Pythia::new(loki.clone(), budget);
+    // An empty PROMETHEUS_URL, as a Deployment's blank env value gives,
+    // means "not configured", not "invalid URL".
+    let prom = match cli.prom.prometheus_url.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(url) => Some(Prom::new(url, cli.prom.prometheus_org_id)?),
+    };
+    let mut pythia = Pythia::new(loki.clone(), budget);
+    if let Some(prom) = &prom {
+        pythia = pythia.with_prometheus(prom.clone());
+    }
+    let prom_url = prom.as_ref().map(|p| p.base_url().to_string());
 
     match cli.command {
         Command::Stdio => {
-            tracing::info!(loki = %loki.base_url(), "serving MCP on stdio");
+            tracing::info!(loki = %loki.base_url(), prometheus = ?prom_url, "serving MCP on stdio");
             pythia
                 .serve(rmcp::transport::stdio())
                 .await?
@@ -93,12 +117,18 @@ async fn main() -> anyhow::Result<()> {
                 // Not fatal: Loki restarting shouldn't crash-loop pythia too.
                 tracing::warn!(loki = %loki.base_url(), "Loki is not ready yet; tools will fail until it is");
             }
+            if let Some(prom) = &prom {
+                if !prom.ready().await {
+                    // Not fatal either: the log tools don't need Prometheus.
+                    tracing::warn!(prometheus = %prom.base_url(), "Prometheus is not ready yet; metric tools will fail until it is");
+                }
+            }
             let shutdown = CancellationToken::new();
             let app = pythia::http::router(pythia, token, shutdown.clone());
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
                 .with_context(|| format!("binding {listen}"))?;
-            tracing::info!(%listen, loki = %loki.base_url(), "serving MCP at /mcp");
+            tracing::info!(%listen, loki = %loki.base_url(), prometheus = ?prom_url, "serving MCP at /mcp");
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     terminate().await;

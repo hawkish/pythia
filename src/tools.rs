@@ -16,8 +16,11 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 use crate::loki::{Direction, Entry, Labels, Loki, QueryResult, Sample, Stream};
+use crate::prom::Prom;
 use crate::render::{self, Budget};
 use crate::time::{parse_timestamp, Range, Since};
+
+mod metrics;
 
 /// What the model reads before its first call, in clients that pass the
 /// instructions on; the `troubleshoot` prompt and the tool descriptions carry
@@ -526,10 +529,24 @@ fn newest_lines(parts: Vec<Vec<Stream>>, n: usize) -> Vec<Stream> {
         .collect()
 }
 
+/// Rewrites each tool's input schema into the subset every model API accepts.
+fn portable(mut router: ToolRouter<Pythia>) -> ToolRouter<Pythia> {
+    for route in router.map.values_mut() {
+        let mut schema = (*route.attr.input_schema).clone();
+        crate::schema::portable(&mut schema);
+        route.attr.input_schema = schema.into();
+    }
+    router
+}
+
 #[derive(Clone)]
 pub struct Pythia {
     loki: Loki,
+    prom: Option<Prom>,
     budget: Budget,
+    /// The server instructions, with the metric paragraph when Prometheus
+    /// is configured.
+    instructions: String,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
 }
@@ -537,18 +554,24 @@ pub struct Pythia {
 #[tool_router]
 impl Pythia {
     pub fn new(loki: Loki, budget: Budget) -> Self {
-        let mut tool_router = Self::tool_router();
-        for route in tool_router.map.values_mut() {
-            let mut schema = (*route.attr.input_schema).clone();
-            crate::schema::portable(&mut schema);
-            route.attr.input_schema = schema.into();
-        }
         Pythia {
             loki,
+            prom: None,
             budget,
-            tool_router,
+            instructions: INSTRUCTIONS.to_string(),
+            tool_router: portable(Self::tool_router()),
             prompt_router: Self::prompt_router(),
         }
+    }
+
+    /// Adds the metric tools and their instructions. Without this call they
+    /// don't exist, so a client of a Loki-only pythia never sees a tool it
+    /// can't use.
+    pub fn with_prometheus(mut self, prom: Prom) -> Self {
+        self.prom = Some(prom);
+        self.tool_router.merge(portable(Self::metric_router()));
+        self.instructions.push_str(metrics::METRIC_INSTRUCTIONS);
+        self
     }
 
     #[tool(
@@ -838,7 +861,10 @@ impl Pythia {
         description = "How to troubleshoot a cluster with pythia's tools: where to start and how to narrow down."
     )]
     async fn troubleshoot(&self) -> Vec<PromptMessage> {
-        vec![PromptMessage::new_text(Role::User, INSTRUCTIONS)]
+        vec![PromptMessage::new_text(
+            Role::User,
+            self.instructions.clone(),
+        )]
     }
 }
 
@@ -858,7 +884,7 @@ impl ServerHandler for Pythia {
                 .build(),
         )
         .with_server_info(Implementation::new("pythia", env!("CARGO_PKG_VERSION")))
-        .with_instructions(INSTRUCTIONS)
+        .with_instructions(self.instructions.clone())
     }
 }
 
