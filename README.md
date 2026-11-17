@@ -177,9 +177,10 @@ list to 39 metrics.
 
 ## Compare with mcp-grafana
 
-[mcp-grafana](https://github.com/grafana/mcp-grafana) also reaches Loki, through Grafana's data
-source proxy. This table compares the two, based on the same questions asked of both servers on a
-small k3s cluster, against the same Loki.
+[mcp-grafana](https://github.com/grafana/mcp-grafana) also reaches Loki and Prometheus, through
+Grafana's data source proxy. This table compares the two, based on the same questions asked of both
+servers on a small k3s cluster, against the same Loki and Prometheus. The metric rows come from a
+Prometheus with about two hours of history, just after the whole cluster restarted.
 
 | | **pythia** | mcp-grafana |
 | --- | --- | --- |
@@ -189,6 +190,11 @@ small k3s cluster, against the same Loki.
 | Lines from several streams | Interleaved in time order, labels printed once per stream | Grouped by stream, so you sort by timestamp to see the order |
 | Capped results | End with a cursor to continue | Flagged as truncated, with no cursor |
 | Empty `detected_level` values | Explains that the field isn't indexed and gives the query to use instead | Returns `[]` |
+| What restarted | 1 call to `metric_summary`: 9 processes that started in the window, with their start times | No tool for it. `changes(process_start_time_seconds[6h]) > 0` found nothing, because every series began at the restart |
+| No alert rules loaded | Says so, so an empty list doesn't read as "all healthy" | `alerting_rules_read` returns `null` |
+| A 6-hour range query over 6 series | 1.8 KB: one line per series, with a sparkline and trend | About 8 KB: all 240 raw points |
+| Metrics for one pod | `metrics_for`: rabbitmq-1's 283 metrics, the app's own first, with type and help. `name: "queue"` cuts it to 39 | `list_prometheus_metric_names` can't filter by pod: all 775 names in Prometheus, without type or help |
+| A log selector with `container`, which Prometheus lacks | `metrics_for` drops `container` and says so. A raw PromQL query that keeps it matches nothing in either server | Returns `[]`, with a generic hint to remove matchers |
 | Write access | None | Read-only with `--disable-write` |
 
 Use both: **pythia** to find what's broken and what the service did at the time, and mcp-grafana for
