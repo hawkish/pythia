@@ -85,6 +85,28 @@ mod lenient {
 
     #[derive(Deserialize)]
     #[serde(untagged)]
+    enum BoolOrString {
+        Bool(bool),
+        String(String),
+    }
+
+    pub fn bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        match Option::<BoolOrString>::deserialize(d)? {
+            None => Ok(None),
+            Some(BoolOrString::Bool(b)) => Ok(Some(b)),
+            Some(BoolOrString::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "" => Ok(None),
+                "true" | "yes" | "1" => Ok(Some(true)),
+                "false" | "no" | "0" => Ok(Some(false)),
+                _ => Err(serde::de::Error::custom(format!(
+                    "expected true or false, got {s:?}"
+                ))),
+            },
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
     enum OneOrMany {
         One(String),
         Many(Vec<String>),
@@ -178,6 +200,9 @@ pub struct QueryMetricArgs {
     pub query: String,
     /// Resolution between points, like "1m" or "15m". Default: Loki picks one for the range.
     pub step: Option<String>,
+    /// Also print every point under each series' summary line. Default false: the summary (sparkline, trend, min, max, mean, last) is usually enough.
+    #[serde(default, deserialize_with = "lenient::bool")]
+    pub points: Option<bool>,
     #[serde(flatten)]
     pub time: TimeArgs,
 }
@@ -603,7 +628,7 @@ impl Pythia {
     }
 
     #[tool(
-        description = "Run a LogQL metric query, like rate(), count_over_time() or sum by (...), over the time range and return the series.",
+        description = "Run a LogQL metric query, like rate(), count_over_time() or sum by (...), over the time range. Each series comes back as one line: a sparkline, its trend, and min, max (with when), mean and last. Pass points: true for the raw values too.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn query_metric(
@@ -622,6 +647,9 @@ impl Pythia {
             .await
             .map_err(|e| e.to_string())?;
         match result {
+            QueryResult::Samples(s) if args.points.unwrap_or(false) => {
+                Ok(render::series_summary(&s, self.budget, "", true))
+            }
             QueryResult::Samples(s) => Ok(render::samples(&s, self.budget, "")),
             QueryResult::Streams(_) => Err(
                 "That is a log query (it returns lines): use query_logs, or wrap it in count_over_time(...[5m]).".into(),
