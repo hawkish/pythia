@@ -3,6 +3,7 @@
 
 pub mod http;
 pub mod loki;
+pub mod prom;
 pub mod render;
 pub mod schema;
 pub mod time;
