@@ -83,6 +83,8 @@ pub struct QueryPrometheusArgs {
 pub struct MetricsForArgs {
     /// A selector, typically a log stream's labels copied from error_summary, like {namespace="rabbitmq", pod="rabbitmq-1", container="rabbitmq"}. Labels Prometheus doesn't have are dropped.
     pub selector: String,
+    /// Only list metrics whose name contains this, ignoring case, like "queue" or "memory". Letters, digits, _ and : only.
+    pub name: Option<String>,
     #[serde(flatten)]
     pub time: TimeArgs,
 }
@@ -309,6 +311,7 @@ impl Pythia {
         let prom = self.prom()?;
         let range = args.time.range()?;
         let matchers = parse_selector(&args.selector)?;
+        let name = name_filter(args.name.as_deref())?;
         let known: BTreeSet<String> = prom
             .labels(&[], range)
             .await
@@ -326,13 +329,16 @@ impl Pythia {
                 shared_hint(&known)
             ));
         }
-        let selector = format!(
-            "{{{}}}",
-            kept.iter()
-                .map(|m| format!("{}{}{}", m.name, m.op, m.value))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let mut parts: Vec<String> = kept
+            .iter()
+            .map(|m| format!("{}{}{}", m.name, m.op, m.value))
+            .collect();
+        // Filtered by Prometheus, not here, so a pod with a thousand series
+        // sends back only the few that match.
+        if let Some(name) = name {
+            parts.push(format!(r#"__name__=~"(?i).*{name}.*""#));
+        }
+        let selector = format!("{{{}}}", parts.join(", "));
 
         let (series, meta) = tokio::join!(
             prom.series(std::slice::from_ref(&selector), range, Some(SERIES_LIMIT)),
@@ -356,6 +362,7 @@ impl Pythia {
             &series,
             &meta,
             &kept_names(&kept),
+            name.is_some(),
             self.budget,
         ));
         if series.len() >= SERIES_LIMIT {
@@ -527,6 +534,53 @@ fn notes(out: &mut String, answer: &Answer) {
     }
 }
 
+/// Checks the `name` argument. Metric names only hold letters, digits, `_`
+/// and `:`, so allowing nothing else means the text goes into a PromQL regex
+/// with no escaping, and a typo like "queue*" gets a clear answer instead of
+/// a regex error.
+fn name_filter(name: Option<&str>) -> Result<Option<&str>, String> {
+    match name.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(n) if n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') => {
+            Ok(Some(n))
+        }
+        Some(n) => Err(format!(
+            "name {n:?} can only hold letters, digits, _ and :, the characters metric names use. It matches any part of a name, so \"queue\" finds rabbitmq_queue_messages."
+        )),
+    }
+}
+
+/// Above this many app metrics, an unfiltered list ends with a suggestion
+/// to narrow it with `name`.
+const LONG_LIST: usize = 40;
+
+/// Words in metric names too generic to narrow anything: units, suffixes,
+/// and the parts of a histogram or summary.
+const GENERIC_WORDS: [&str; 12] = [
+    "total", "seconds", "bytes", "count", "sum", "bucket", "info", "ratio", "created", "max",
+    "min", "time",
+];
+
+/// The word that occurs in the most metric names, after each name's first
+/// word (its namespace, like `rabbitmq`) and generic words, as an example
+/// that's sure to match something.
+fn common_word<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in names {
+        let words: BTreeSet<&str> = name
+            .split(['_', ':'])
+            .skip(1)
+            .filter(|w| w.len() > 2 && !GENERIC_WORDS.contains(w))
+            .collect();
+        for w in words {
+            *counts.entry(w).or_default() += 1;
+        }
+    }
+    let mut best: Vec<(&str, usize)> = counts.into_iter().collect();
+    best.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    best.first().map(|(w, _)| w.to_string())
+}
+
 fn kept_names(kept: &[&super::Matcher]) -> BTreeSet<String> {
     kept.iter().map(|m| m.name.to_string()).collect()
 }
@@ -551,36 +605,86 @@ fn shared_hint(known: &BTreeSet<String>) -> String {
     names.join(", ")
 }
 
-/// One line per metric name: type, how many series, and its help text cut
-/// to one line. `up` and `process_*` go first, as the health metrics nearly
-/// every target has, then the rest by series count.
+/// Metric families a language runtime or the scrape itself exports, the same
+/// on every target. They're rarely what an incident is about, and they're
+/// numerous: RabbitMQ's Erlang VM alone exports 79 metrics and 700 series
+/// per pod. Ranked by series count with the rest, they buried the app's own
+/// metrics past line 180. `process_*` isn't here: start time, memory and
+/// file descriptors are health signals, and they go first.
+const RUNTIME_FAMILIES: [&str; 10] = [
+    "erlang_vm_",
+    "erlang_mnesia_",
+    "go_",
+    "jvm_",
+    "python_",
+    "dotnet_",
+    "nodejs_",
+    "promhttp_",
+    "telemetry_",
+    "scrape_",
+];
+
+fn runtime_family(name: &str) -> Option<&'static str> {
+    RUNTIME_FAMILIES.into_iter().find(|f| name.starts_with(f))
+}
+
+/// One line per metric name, with its type, series count and help text cut
+/// to one line, in this order:
+/// 1. `up`, then `process_*`: the health metrics nearly every target has.
+/// 2. The app's own metrics, by series count.
+/// 3. Each runtime family from [`RUNTIME_FAMILIES`] as a single line of
+///    names, without help text, so they stay findable without costing a
+///    line each.
 fn metric_list(
     series: &[Labels],
     meta: &BTreeMap<String, crate::prom::Metadata>,
     selector_labels: &BTreeSet<String>,
+    filtered: bool,
     budget: Budget,
 ) -> String {
     if series.is_empty() {
-        return "No series match this selector in the time range.\n".to_string();
+        let what = if filtered {
+            "No metric with that name matches this selector in the time range: try a shorter part of the name."
+        } else {
+            "No series match this selector in the time range."
+        };
+        return format!("{what}\n");
     }
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut other_labels: BTreeSet<&str> = BTreeSet::new();
     for s in series {
-        if let Some(name) = s.get("__name__") {
-            *counts.entry(name).or_default() += 1;
+        let Some(name) = s.get("__name__") else {
+            continue;
+        };
+        *counts.entry(name).or_default() += 1;
+        // Runtime labels, like the Erlang VM's alloc and usage, would only
+        // crowd out the ones worth grouping the app's metrics by.
+        if runtime_family(name).is_none() {
+            other_labels.extend(
+                s.keys()
+                    .map(String::as_str)
+                    .filter(|k| *k != "__name__" && !selector_labels.contains(*k)),
+            );
         }
-        other_labels.extend(
-            s.keys()
-                .map(String::as_str)
-                .filter(|k| *k != "__name__" && !selector_labels.contains(*k)),
-        );
+    }
+
+    let mut families: BTreeMap<&str, (Vec<&str>, usize)> = BTreeMap::new();
+    let mut names: Vec<(&str, usize)> = Vec::new();
+    for (name, n) in counts {
+        match runtime_family(name) {
+            Some(f) => {
+                let entry = families.entry(f).or_default();
+                entry.0.push(name);
+                entry.1 += n;
+            }
+            None => names.push((name, n)),
+        }
     }
     let rank = |name: &str| match name {
         "up" => 0,
         n if n.starts_with("process_") => 1,
         _ => 2,
     };
-    let mut names: Vec<(&str, usize)> = counts.into_iter().collect();
     names.sort_by(|a, b| {
         rank(a.0)
             .cmp(&rank(b.0))
@@ -589,9 +693,11 @@ fn metric_list(
     });
 
     let mut out = String::new();
+    let full =
+        |out: &String, shown: usize| shown >= budget.max_lines || out.len() >= budget.max_bytes;
     let mut shown = 0;
     for (name, n) in &names {
-        if shown >= budget.max_lines || out.len() >= budget.max_bytes {
+        if full(&out, shown) {
             break;
         }
         let (kind, help) = meta.get(*name).map_or(("", ""), |m| {
@@ -601,20 +707,50 @@ fn metric_list(
         let _ = writeln!(out, "{name} ({kind}, {n} series) {help}");
         shown += 1;
     }
+    let mut families_shown = 0;
+    if !families.is_empty() && !full(&out, shown) {
+        out.push_str("\nRuntime and scrape metrics, the same on every target:\n");
+        let mut by_size: Vec<_> = families.iter().collect();
+        by_size.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(b.0)));
+        for (family, (members, n)) in by_size {
+            if full(&out, shown) {
+                break;
+            }
+            let _ = writeln!(
+                out,
+                "{family}* ({} metric{}, {n} series): {}",
+                members.len(),
+                if members.len() == 1 { "" } else { "s" },
+                members.join(", ")
+            );
+            shown += 1;
+            families_shown += members.len();
+        }
+    }
+
+    let total = names.len() + families.values().map(|f| f.0.len()).sum::<usize>();
+    let listed = shown.min(names.len()) + families_shown;
     let _ = write!(
         out,
-        "\n{shown} of {} metrics, health metrics first, then by series count",
-        names.len()
+        "\n{listed} of {total} metrics: health first, then the app's own by series count, then runtime families"
     );
-    if shown < names.len() {
+    if listed < total {
         out.push_str(" (output cap reached: narrow the selector)");
     }
     out.push_str(".\n");
     if !other_labels.is_empty() {
         let _ = writeln!(
             out,
-            "Other labels on these series, for sum by (...): {}.",
+            "Other labels on the app's series, for sum by (...): {}.",
             other_labels.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let app = names.iter().filter(|(n, _)| rank(n) == 2);
+    if !filtered && app.clone().count() > LONG_LIST {
+        let example = common_word(app.map(|(n, _)| *n)).unwrap_or_else(|| "queue".into());
+        let _ = writeln!(
+            out,
+            "That's a long list: pass name to keep only the metrics whose name contains a word, like name: \"{example}\"."
         );
     }
     out
@@ -760,7 +896,7 @@ mod tests {
             max_lines: 500,
             max_bytes: 65_536,
         };
-        let out = metric_list(&series, &meta, &["pod".to_string()].into(), budget);
+        let out = metric_list(&series, &meta, &["pod".to_string()].into(), false, budget);
         let order: Vec<&str> = out
             .lines()
             .take(4)
@@ -777,9 +913,120 @@ mod tests {
         );
         assert!(out.contains("rabbitmq_queue_messages (gauge, 2 series) Sum of ready and unacknowledged messages\n"), "{out}");
         assert!(
-            out.contains("Other labels on these series, for sum by (...): queue."),
+            out.contains("Other labels on the app's series, for sum by (...): queue."),
             "{out}"
         );
+    }
+
+    #[test]
+    fn runtime_families_go_last_as_one_line_each_and_their_labels_are_left_out() {
+        // The shape of rabbitmq-1 on the home cluster: Erlang VM internals
+        // with far more series than the app's own metrics.
+        let s = |name: &str, extra: (&str, &str)| -> Labels {
+            [
+                ("__name__".to_string(), name.to_string()),
+                ("pod".to_string(), "rabbitmq-1".to_string()),
+                (extra.0.to_string(), extra.1.to_string()),
+            ]
+            .into()
+        };
+        let mut series: Vec<Labels> = (0..700)
+            .map(|i| s("erlang_vm_allocators", ("alloc", &i.to_string())))
+            .collect();
+        series
+            .extend((0..25).map(|i| s("erlang_vm_msacc_gc_seconds_total", ("id", &i.to_string()))));
+        series.push(s("go_goroutines", ("usage", "x")));
+        series.push(s("scrape_duration_seconds", ("job", "rabbitmq")));
+        series.push(s("rabbitmq_queue_messages", ("queue", "agenda")));
+        series.push(s("process_start_time_seconds", ("job", "rabbitmq")));
+        let budget = Budget {
+            max_lines: 500,
+            max_bytes: 65_536,
+        };
+        let out = metric_list(
+            &series,
+            &BTreeMap::new(),
+            &["pod".to_string()].into(),
+            false,
+            budget,
+        );
+        let first: Vec<&str> = out
+            .lines()
+            .take(2)
+            .map(|l| l.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            first,
+            ["process_start_time_seconds", "rabbitmq_queue_messages"],
+            "{out}"
+        );
+        assert!(
+            out.contains("erlang_vm_* (2 metrics, 725 series): erlang_vm_allocators, erlang_vm_msacc_gc_seconds_total\n"),
+            "{out}"
+        );
+        assert!(
+            out.find("erlang_vm_*").unwrap() < out.find("go_*").unwrap(),
+            "largest family first: {out}"
+        );
+        assert!(out.contains("scrape_* (1 metric, 1 series)"), "{out}");
+        assert!(out.contains("6 of 6 metrics"), "{out}");
+        // alloc, id and usage belong to runtime series only.
+        assert!(out.contains("for sum by (...): job, queue."), "{out}");
+        assert_eq!(out.lines().count(), 10, "{out}");
+    }
+
+    #[test]
+    fn a_name_is_checked_before_it_reaches_a_promql_regex() {
+        assert_eq!(name_filter(None), Ok(None));
+        assert_eq!(name_filter(Some("  ")), Ok(None));
+        assert_eq!(name_filter(Some("queue")), Ok(Some("queue")));
+        assert_eq!(name_filter(Some("node:cpu_1m")), Ok(Some("node:cpu_1m")));
+        for bad in ["queue*", "a\"b", "x.y", "queue|memory"] {
+            let err = name_filter(Some(bad)).unwrap_err();
+            assert!(err.contains("letters, digits, _ and :"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_long_unfiltered_list_suggests_a_name_from_its_own_metrics() {
+        let series: Vec<Labels> = (0..45)
+            .map(|i| {
+                let name = if i % 3 == 0 {
+                    format!("rabbitmq_queue_m{i}_total")
+                } else {
+                    format!("rabbitmq_conn{i}_bytes")
+                };
+                [("__name__".to_string(), name)].into()
+            })
+            .collect();
+        let budget = Budget {
+            max_lines: 500,
+            max_bytes: 65_536,
+        };
+        let out = metric_list(&series, &BTreeMap::new(), &BTreeSet::new(), false, budget);
+        assert!(out.contains("like name: \"queue\"."), "{out}");
+        let filtered = metric_list(&series, &BTreeMap::new(), &BTreeSet::new(), true, budget);
+        assert!(!filtered.contains("long list"), "{filtered}");
+        let short = metric_list(
+            &series[..10],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            false,
+            budget,
+        );
+        assert!(!short.contains("long list"), "{short}");
+    }
+
+    #[test]
+    fn the_common_word_skips_namespaces_and_units() {
+        let names = [
+            "rabbitmq_queue_messages",
+            "rabbitmq_queue_consumers",
+            "rabbitmq_connections_opened_total",
+            "rabbitmq_process_resident_memory_bytes",
+        ];
+        assert_eq!(common_word(names.into_iter()).as_deref(), Some("queue"));
+        assert_eq!(common_word(["up", "go_info"].into_iter()), None);
     }
 
     #[test]

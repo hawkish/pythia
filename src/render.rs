@@ -402,14 +402,20 @@ pub fn series_summary(samples: &[Sample], budget: Budget, unit: &str, points: bo
                 let _ = writeln!(out, "{set}no numeric values ({} points)", s.points.len());
             }
             Some(m) => {
+                // A flat series has no peak worth dating: its "max" is
+                // the first point, which only adds a timestamp to read.
+                let peak = if m.trend == "flat" {
+                    String::new()
+                } else {
+                    format!(" at {}", instant(m.peak_at))
+                };
                 let _ = write!(
                     out,
-                    "{set}{} {} min {} max {}{unit} at {} mean {} last {}",
+                    "{set}{} {} min {} max {}{unit}{peak} mean {} last {}",
                     sparkline(&s.points, cells, (t0, t1), (m.min, m.max)),
                     m.trend,
                     number(m.min),
                     number(m.max),
-                    instant(m.peak_at),
                     number(m.mean),
                     number(m.last),
                 );
@@ -769,7 +775,7 @@ mod tests {
             out.contains("spiky min 1 max 80 at 1970-01-01T00:05:00Z"),
             "{out}"
         );
-        assert!(out.contains("flat min 3 max 3"), "{out}");
+        assert!(out.contains("flat min 3 max 3 mean 3 last 3"), "{out}");
         assert!(out.contains("2 of 2 series, largest max first."), "{out}");
         assert_eq!(out.lines().count(), 5, "{out}");
     }

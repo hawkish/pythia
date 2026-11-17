@@ -631,3 +631,48 @@ async fn query_prometheus_passes_a_parse_error_back_and_summarises_a_matrix() {
     assert!(text.contains("rising min 0 max 119"), "{text}");
     assert!(text.len() < 600, "{} bytes: {text}", text.len());
 }
+
+#[tokio::test]
+async fn metrics_for_sends_the_name_to_prometheus_as_a_case_insensitive_matcher() {
+    let loki = MockServer::start().await;
+    let prom = MockServer::start().await;
+    Mock::given(path("/api/v1/labels"))
+        .respond_with(prom_ok(json!(["__name__", "namespace", "pod"])))
+        .mount(&prom)
+        .await;
+    Mock::given(path("/api/v1/series"))
+        .and(wiremock::matchers::query_param(
+            "match[]",
+            "{pod=\"rabbitmq-1\", __name__=~\"(?i).*Queue.*\"}",
+        ))
+        .respond_with(prom_ok(json!([
+            {"__name__": "rabbitmq_queue_messages", "pod": "rabbitmq-1"}
+        ])))
+        .mount(&prom)
+        .await;
+    Mock::given(path("/api/v1/metadata"))
+        .respond_with(prom_ok(json!({})))
+        .mount(&prom)
+        .await;
+
+    let client = Client::connect(&start_with(&loki, Some(&prom)).await).await;
+    let ok = client
+        .call(
+            "metrics_for",
+            json!({"selector": "{pod=\"rabbitmq-1\"}", "name": "Queue"}),
+        )
+        .await;
+    let text = ok["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("rabbitmq_queue_messages (untyped, 1 series)"),
+        "{text}"
+    );
+
+    let bad = client
+        .call(
+            "metrics_for",
+            json!({"selector": "{pod=\"rabbitmq-1\"}", "name": "queue.*"}),
+        )
+        .await;
+    assert_eq!(bad["isError"], true, "{bad}");
+}

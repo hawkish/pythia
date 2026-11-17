@@ -118,7 +118,7 @@ log tools, and the instructions don't mention metrics.
 | Tool | Use it to |
 | --- | --- |
 | `metric_summary` | Start here for metrics. Lists firing alerts, targets Prometheus can't scrape with the scrape error, processes that started or restarted in the window, and targets that went down and came back. Narrow it with `selector` |
-| `metrics_for` | Go from a log stream to its metrics. Pass the labels `error_summary` printed, and get the metrics Prometheus has for the same pod, with type, series count, and help text |
+| `metrics_for` | Go from a log stream to its metrics. Pass the labels `error_summary` printed, and get the metrics Prometheus has for the same pod, with type, series count, and help text. Narrow a long list with `name`, like `"queue"` |
 | `query_prometheus` | Run PromQL over a range, or at one instant with `instant: true` |
 
 **pythia** compacts each result for a context window instead of passing Loki's JSON through. It prints
@@ -171,7 +171,10 @@ selector from another cleanly, and metrics have far less noise than logs.
 
 `metrics_for` drops the labels that only Loki has, like `container`, `service_name`, or `unit`, and
 says which ones it dropped. That way a selector copied from `error_summary` works against
-Prometheus as it is.
+Prometheus as it is. It lists the app's own metrics before the runtime families every target
+exports, like `erlang_vm_*` or `go_*`, which get one line each. For one RabbitMQ pod, that puts
+`rabbitmq_queue_messages` at line 108 of 204 instead of 189 of 289. `name: "queue"` cuts the same
+list to 39 metrics.
 
 ## Compare with mcp-grafana
 
