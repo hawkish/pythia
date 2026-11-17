@@ -172,7 +172,7 @@ selector from another cleanly, and metrics have far less noise than logs.
 says which ones it dropped. That way a selector copied from `error_summary` works against
 Prometheus as it is. It lists the app's own metrics before the runtime families every target
 exports, like `erlang_vm_*` or `go_*`, which get one line each. For one RabbitMQ pod, that puts
-`rabbitmq_queue_messages` at line 108 of 204 instead of 189 of 289. `name: "queue"` cuts the same
+`rabbitmq_queue_messages` around line 110 instead of 189. `name: "queue"` cuts the same
 list to 39 metrics.
 
 ## Compare with mcp-grafana
