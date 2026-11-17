@@ -8,6 +8,10 @@ tools, so the agent can answer "why is rabbitmq-1 restarting?" without you pasti
 Grafana. It works with any MCP client and any model that can call tools: Claude Code, opencode,
 Codex, VS Code, and others.
 
+If the cluster also runs Prometheus, point **pythia** at it and you get three more tools. The agent
+can then check whether rabbitmq-1 restarted and what its queues did at the time, in the same
+conversation.
+
 **pythia** doesn't need to know how your cluster labels its logs. It reads streams as they appear in
 Loki and ranks them by errors. Each stream's own labels then tell the model which pod, container,
 node, or systemd unit is in trouble. It's a single Rust binary built on the official
@@ -16,7 +20,9 @@ node, or systemd unit is in trouble. It's a single Rust binary built on the offi
 
 **pythia** needs Loki 3.0 or later, with service-name and log-level detection on. Both are on by
 default. Loki adds a `service_name` label to every stream and a `detected_level` to every line, and
-**pythia** relies on both to find errors without assuming any labels of its own.
+**pythia** relies on both to find errors without assuming any labels of its own. The metric tools
+work with anything that serves the Prometheus HTTP API, such as Prometheus, Mimir, or Thanos, and
+need no exporters beyond what your targets already expose.
 
 ## Connect a client
 
@@ -106,13 +112,34 @@ Every tool is read-only. Time ranges default to the last hour. To change one, pa
 | `volume` | Find the noisiest streams or label values |
 | `labels`, `label_values`, `series` | Find what exists to filter on |
 
+With `PROMETHEUS_URL` set, **pythia** adds three metric tools. Without it, clients see only the nine
+log tools, and the instructions don't mention metrics.
+
+| Tool | Use it to |
+| --- | --- |
+| `metric_summary` | Start here for metrics. Lists firing alerts, targets Prometheus can't scrape with the scrape error, processes that started or restarted in the window, and targets that went down and came back. Narrow it with `selector` |
+| `metrics_for` | Go from a log stream to its metrics. Pass the labels `error_summary` printed, and get the metrics Prometheus has for the same pod, with type, series count, and help text |
+| `query_prometheus` | Run PromQL over a range, or at one instant with `instant: true` |
+
 **pythia** compacts each result for a context window instead of passing Loki's JSON through. It prints
 labels that every stream shares once, gives each stream a handle like `s1`, and sorts lines by
 time. A result stops at 500 lines or 64 KiB and ends with a cursor to continue. It never cuts
 silently, because a truncated result would read as "that's everything."
 
-Loki's errors come back as tool errors, not protocol errors. When a query is bad, the model sees
-Loki's LogQL parse error and can fix the query itself.
+Metric results get the same treatment. `query_metric` and `query_prometheus` print each series as
+one line instead of every point, sorted by peak:
+
+```
+{app="argocd-server", pod="argo-cd-argocd-server-7f5d8688ff-7v42k"} █▄▃▁ falling min 132739072 max 143360000 at 2026-11-17T17:40:00Z mean 137113600 last 132739072
+```
+
+The sparkline has up to eight cells on a time axis that every series in the result shares, and
+`·` marks a cell with no data. The trend is one of `flat`, `rising`, `falling`, `swinging`,
+`spiky`, or `steady`, and a range under 2% of the mean counts as `flat`. Pass `points: true` when
+you need the raw values.
+
+Loki's and Prometheus's errors come back as tool errors, not protocol errors. When a query is bad,
+the model sees the LogQL or PromQL parse error and can fix the query itself.
 
 Tool schemas use only the JSON Schema that every model API accepts: plain `type`, `properties`,
 `items`, `enum`, and `required`, with no `$ref`, `oneOf`, nullable type lists, or custom formats.
@@ -135,6 +162,17 @@ like `job` or `container_name` that might not exist.
 and `pattern_ingester.enabled`. Until they're on, those two tools say which setting to turn on.
 The other tools work either way.
 
+`metric_summary` finds restarts through `process_start_time_seconds`, which the process collectors
+in the Go, Java, Python, and Erlang client libraries export by default. It doesn't need
+kube-state-metrics or cAdvisor, so it works on a Prometheus that scrapes only your apps. When
+Prometheus has no alerting rules, `metric_summary` says so. An empty list of alerts would otherwise
+read as "all healthy." Unlike `error_summary`, it takes no `exclude`: PromQL can't subtract one
+selector from another cleanly, and metrics have far less noise than logs.
+
+`metrics_for` drops the labels that only Loki has, like `container`, `service_name`, or `unit`, and
+says which ones it dropped. That way a selector copied from `error_summary` works against
+Prometheus as it is.
+
 ## Compare with mcp-grafana
 
 [mcp-grafana](https://github.com/grafana/mcp-grafana) also reaches Loki, through Grafana's data
@@ -143,7 +181,7 @@ small k3s cluster, against the same Loki.
 
 | | **pythia** | mcp-grafana |
 | --- | --- | --- |
-| Scope | Loki only, in 9 tools | Loki, Prometheus, dashboards, alert rules, Tempo, OnCall, and incidents, in 63 tools |
+| Scope | Loki in 9 tools, plus Prometheus in 3 more when configured | Loki, Prometheus, dashboards, alert rules, Tempo, OnCall, and incidents, in 63 tools |
 | Find what's erroring | 1 call to `error_summary`: 6 error lines across 2 streams, with the lines | No tool for it. A count by `detected_level` found nothing, and a regex count found 74 lines, 68 of them logs of the search queries themselves |
 | Logs of its own queries | Filtered out of `error_summary` | Counted as errors, unless the model writes the filter itself |
 | Lines from several streams | Interleaved in time order, labels printed once per stream | Grouped by stream, so you sort by timestamp to see the order |
@@ -151,8 +189,8 @@ small k3s cluster, against the same Loki.
 | Empty `detected_level` values | Explains that the field isn't indexed and gives the query to use instead | Returns `[]` |
 | Write access | None | Read-only with `--disable-write` |
 
-Use both: **pythia** to find what's broken in the logs, and mcp-grafana for metrics, dashboards,
-and alerts.
+Use both: **pythia** to find what's broken and what the service did at the time, and mcp-grafana for
+dashboards, managing alert rules, traces, and on-call.
 
 ## Run it
 
@@ -168,6 +206,13 @@ through a port-forward, so you can try a change without deploying it:
 ```bash
 kubectl -n monitoring port-forward svc/loki 3100
 claude mcp add pythia-dev -e LOKI_URL=http://localhost:3100 -- ~/git/pythia/target/debug/pythia stdio
+```
+
+To try the metric tools too, port-forward Prometheus in a second terminal and add
+`-e PROMETHEUS_URL=http://localhost:9090`:
+
+```bash
+kubectl -n monitoring port-forward svc/prometheus-server 9090:80
 ```
 
 In opencode, the same server is a `local` entry:
@@ -186,6 +231,8 @@ Configure either mode with these environment variables:
 | --- | --- | --- |
 | `LOKI_URL` | `http://loki.monitoring.svc.cluster.local:3100` | Must be `http://`. The binary has no TLS: reqwest's rustls backends need aws-lc-sys, which needs cmake and clang in the Nix sandbox, and Loki is plain HTTP inside the cluster anyway |
 | `LOKI_ORG_ID` | Not set | Sent as `X-Scope-OrgID`, for a multi-tenant Loki |
+| `PROMETHEUS_URL` | Not set | Turns on the metric tools, like `http://prometheus-server.monitoring.svc`. Must be `http://`, for the same reason as `LOKI_URL`. Empty counts as not set |
+| `PROMETHEUS_ORG_ID` | Not set | Sent as `X-Scope-OrgID`, for Mimir or Cortex |
 | `PYTHIA_TOKEN` | None | Required by `serve` |
 | `PYTHIA_MAX_LINES` | `500` | Lines or series per result |
 | `PYTHIA_MAX_BYTES` | `65536` | About 16,000 tokens: enough to read an incident, with room left to reason |
@@ -206,6 +253,7 @@ You need:
 
 - A cluster with Argo CD installed, and a Git repo that Argo CD can read.
 - Loki 3.0 or later in the same cluster, as described at the start of this README.
+- Optionally, Prometheus in the same cluster, for the metric tools.
 - `kubectl` access to that cluster, to create Secrets.
 - Read access to this repo. The `ghcr.io/hawkish/pythia` image is private and inherits the repo's
   access, so a GitHub token with `read:packages` from your account can pull it.
@@ -247,8 +295,9 @@ images:
 ```
 
 `pythia/deployment.yaml` runs one replica. The image's entrypoint is `pythia serve`, which listens
-on `0.0.0.0:8080`, so it needs no arguments. **pythia** only calls Loki over HTTP, so it runs as
-`nobody` with no Kubernetes API access and a read-only root filesystem:
+on `0.0.0.0:8080`, so it needs no arguments. **pythia** only calls Loki and Prometheus over HTTP, so
+it runs as `nobody` with no Kubernetes API access and a read-only root filesystem. A Prometheus
+without auth, as the community Helm chart installs it, takes one more `env` entry:
 
 ```yaml
 apiVersion: apps/v1
@@ -282,6 +331,9 @@ spec:
           env:
             - name: LOKI_URL
               value: http://loki.monitoring.svc.cluster.local:3100
+            # Uncomment to add the metric tools.
+            # - name: PROMETHEUS_URL
+            #   value: http://prometheus-server.monitoring.svc
             - name: PYTHIA_TOKEN
               valueFrom:
                 secretKeyRef:

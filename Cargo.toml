@@ -2,7 +2,7 @@
 name = "pythia"
 version = "0.4.5"
 edition = "2021"
-description = "A read-only MCP server that lets any MCP client troubleshoot a cluster through Loki"
+description = "A read-only MCP server that lets any MCP client troubleshoot a cluster through Loki, and Prometheus when configured"
 repository = "https://github.com/hawkish/pythia"
 license = "MIT"
 publish = false
