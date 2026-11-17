@@ -15,8 +15,7 @@ conversation.
 **pythia** doesn't need to know how your cluster labels its logs. It reads streams as they appear in
 Loki and ranks them by errors. Each stream's own labels then tell the model which pod, container,
 node, or systemd unit is in trouble. It's a single Rust binary built on the official
-[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) SDK. For the original design, see
-[plan.md](plan.md).
+[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) SDK.
 
 **pythia** needs Loki 3.0 or later, with service-name and log-level detection on. Both are on by
 default. Loki adds a `service_name` label to every stream and a `detected_level` to every line, and
